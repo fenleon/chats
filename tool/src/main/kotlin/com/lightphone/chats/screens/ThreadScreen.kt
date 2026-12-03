@@ -1686,12 +1686,19 @@ class ThreadScreen(
                             },
                             contentDescription = "Record voice note",
                         ),
+                        // Attach a photo — bottom middle, between voice note and compose.
+                        LightBarButton.LightIcon(
+                            icon = LightIcons.ADD,
+                            onClick = {
+                                navigateTo(screenFactory = { PickPhotoScreen(it, room.id) })
+                            },
+                            contentDescription = "Attach photo",
+                        ),
                         LightBarButton.LightIcon(
                             icon = LightIcons.COMPOSE_MESSAGE,
                             onClick = { openComposer() },
                             contentDescription = "New message",
                         ),
-                        null,
                     ),
                 )
             }

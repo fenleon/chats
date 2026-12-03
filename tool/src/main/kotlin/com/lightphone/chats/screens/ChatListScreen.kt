@@ -30,6 +30,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.lightphone.chats.BuildConfig
 import com.lightphone.chats.ChatClient
 import com.lightphone.chats.ChatSettings
 import com.lightphone.chats.Snapshots
@@ -342,8 +343,24 @@ class ChatListViewModel : LightViewModel<Unit>() {
 }
 
 @InitialScreen
-class ChatListScreen(sealedActivity: SealedLightActivity) :
+class ChatListScreen(private val sealedActivity: SealedLightActivity) :
     LightScreen<Unit, ChatListViewModel>(sealedActivity) {
+
+    override fun willShow() {
+        super.willShow()
+        if (BuildConfig.DEBUG) {
+            sealedActivity.takeLaunchExtra(DEBUG_PREVIEW_ROOM_EXTRA)?.takeIf { it.isNotBlank() }?.let { name ->
+                viewModel.openRoom.value = ChatsMethods.GetRooms.Room(
+                    id = DEBUG_PREVIEW_ROOM_ID,
+                    name = name,
+                    lastMessage = "",
+                    unreadCount = 0,
+                    lastTimestampMs = 0L,
+                    isDirect = true,
+                )
+            }
+        }
+    }
 
     override val viewModelClass: Class<ChatListViewModel>
         get() = ChatListViewModel::class.java
@@ -660,6 +677,11 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
 
     private fun openSettings() {
         navigateTo(screenFactory = { SettingsScreen(it) })
+    }
+
+    private companion object {
+        const val DEBUG_PREVIEW_ROOM_EXTRA = "debug_preview_room"
+        const val DEBUG_PREVIEW_ROOM_ID = "!debug-preview:local"
     }
 }
 

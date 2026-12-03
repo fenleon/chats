@@ -300,6 +300,10 @@ object ChatClient {
     suspend fun sendVoiceNote(roomId: String, file: java.io.File): Boolean =
         runCatching { MatrixRepository.sendVoiceNote(roomId, file) }.getOrDefault(false)
 
+    /** Uploads and sends a compressed photo to [roomId]. */
+    suspend fun sendPhoto(roomId: String, payload: MatrixRepository.PhotoPayload): Boolean =
+        runCatching { MatrixRepository.sendPhoto(roomId, payload) }.getOrDefault(false)
+
     /** Kicks one immediate sync round (Manual Sync Now). */
     fun syncNow() = MatrixRepository.syncNow()
 }
