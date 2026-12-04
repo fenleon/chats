@@ -819,29 +819,26 @@ object MatrixRepository {
     private suspend fun timedSyncOnce(c: MatrixClient, reason: String): Result<Unit> {
         val t0 = android.os.SystemClock.elapsedRealtime()
         val refreshToken = if (reason == "manual") roomListRefreshTracker.begin() else null
-        return try {
-            val result = runCatching { c.syncOnce(Presence.OFFLINE).getOrThrow() }
-                .onSuccess {
-                    offlinePublishJob?.cancel() // a healthy round cancels a pending offline publish
-                    setConnectionState(ChatConnectionState.Syncing)
-                    recordSyncRoundOk()
-                }
-                .onFailure {
-                    recordSyncRoundFailed()
-                    publishOfflineDebounced("sync failed")
-                }
-            // The round's ingest (parse/decrypt/store) is done once syncOnce
-            // returns — release the sync-ingest gate here. In slow mode no further
-            // /sync request follows for minutes, so without this stamp the gate
-            // would read "in flight" until the next round and every heavy consumer
-            // would burn its full 8s yield for nothing.
-            syncRoundEndedAt = android.os.SystemClock.elapsedRealtime()
-            android.util.Log.d(TAG, "syncOnce took ${android.os.SystemClock.elapsedRealtime() - t0}ms ($reason)")
-            Diagnostics.record("syncOnce took ${android.os.SystemClock.elapsedRealtime() - t0}ms ($reason)")
-            result
-        } finally {
-            if (refreshToken != null) roomListRefreshTracker.end(refreshToken)
-        }
+        val result = runCatching { c.syncOnce(Presence.OFFLINE).getOrThrow() }
+            .also { if (refreshToken != null) roomListRefreshTracker.end(refreshToken) }
+            .onSuccess {
+                offlinePublishJob?.cancel() // a healthy round cancels a pending offline publish
+                setConnectionState(ChatConnectionState.Syncing)
+                recordSyncRoundOk()
+            }
+            .onFailure {
+                recordSyncRoundFailed()
+                publishOfflineDebounced("sync failed")
+            }
+        // The round's ingest (parse/decrypt/store) is done once syncOnce
+        // returns — release the sync-ingest gate here. In slow mode no further
+        // /sync request follows for minutes, so without this stamp the gate
+        // would read "in flight" until the next round and every heavy consumer
+        // would burn its full 8s yield for nothing.
+        syncRoundEndedAt = android.os.SystemClock.elapsedRealtime()
+        android.util.Log.d(TAG, "syncOnce took ${android.os.SystemClock.elapsedRealtime() - t0}ms ($reason)")
+        Diagnostics.record("syncOnce took ${android.os.SystemClock.elapsedRealtime() - t0}ms ($reason)")
+        return result
     }
 
     /** Delivery-health stamping: one successful round resets the failure
@@ -7499,16 +7496,10 @@ object MatrixRepository {
                         android.util.Log.d(TAG, "sync round: ${join.size} joined room(s) → ${join.size} row resolves")
                     }
                     for ((roomId, joinedRoom) in join) {
-                        val unreadNotifications = joinedRoom.unreadNotifications
-                        val unreadCountChanged = if (unreadNotifications != null) {
-                            val prevCount = serverUnreadCounts[roomId.full]
-                            val count = unreadNotifications.notificationCount?.toInt() ?: 0
-                            if (prevCount != count) {
-                                serverUnreadCounts[roomId.full] = count
-                            }
-                            (prevCount ?: 0) != count
-                        } else {
-                            false
+                        val prevCount = serverUnreadCounts[roomId.full]
+                        val count = joinedRoom.unreadNotifications?.notificationCount?.toInt() ?: 0
+                        if (prevCount != count) {
+                            serverUnreadCounts[roomId.full] = count
                         }
                         val hasListChanges = ListRefreshIndicator.hasListRelevantSyncChanges(
                             hasTimelineEvents = !joinedRoom.timeline?.events.isNullOrEmpty(),
@@ -7518,11 +7509,8 @@ object MatrixRepository {
                             hasReceiptEvents = joinedRoom.ephemeral?.events?.any {
                                 it.content is ReceiptEventContent
                             } == true,
-                            unreadCountChanged = unreadCountChanged,
+                            unreadCountChanged = (prevCount ?: 0) != count,
                         )
-                        // Skip typing-only ephemeral sync entries: they cannot affect
-                        // any conversation-list row and must not trigger list refresh work.
-                        if (!hasListChanges) continue
                         // The join map IS the invalidation list: every room in
                         // it changed somehow (timeline, state, receipts,
                         // counts). publishRoomRowNow is burst-deduped, so a
@@ -7533,12 +7521,12 @@ object MatrixRepository {
                         // ROOM_LIST (summary) / STORE_TIMELINE_EVENTS
                         // (timeline) subscribers have fully persisted this
                         // response — no pre-ingest race.
-                        val refreshToken = if (initialRoomCrawlDone) roomListRefreshTracker.begin() else null
+                        val refreshToken = if (initialRoomCrawlDone && hasListChanges) roomListRefreshTracker.begin() else null
                         scope.launch {
                             val room = withTimeoutOrNull(ROOM_BUDGET_MS) {
                                 c.room.getById(roomId).firstOrNull()
                             } ?: return@launch
-                            publishRoomRowNow(c, roomId, room)
+                            publishRoomRowNow(c, roomId, room, trackRefresh = hasListChanges)
                         }.invokeOnCompletion {
                             if (refreshToken != null) roomListRefreshTracker.end(refreshToken)
                         }
@@ -8033,12 +8021,12 @@ object MatrixRepository {
      * publish, and one single-room resolve per room there would double the
      * crawl's work.
      */
-    private fun publishRoomRowNow(c: MatrixClient, roomId: RoomId, room: MatrixRoom) {
+    private fun publishRoomRowNow(c: MatrixClient, roomId: RoomId, room: MatrixRoom, trackRefresh: Boolean = true) {
         if (roomListDirtyAt == 0L) roomListDirtyAt = android.os.SystemClock.elapsedRealtime()
         if (!initialRoomCrawlDone) return
         val key = roomId.full
         if (!singleRoomPublishInFlight.add(key)) return
-        val refreshToken = roomListRefreshTracker.begin()
+        val refreshToken = if (trackRefresh) roomListRefreshTracker.begin() else null
         scope.launch {
             try {
                 runCatching {
@@ -8062,7 +8050,7 @@ object MatrixRepository {
                 singleRoomPublishInFlight.remove(key)
             }
         }.invokeOnCompletion {
-            roomListRefreshTracker.end(refreshToken)
+            if (refreshToken != null) roomListRefreshTracker.end(refreshToken)
         }
     }
 
@@ -8250,22 +8238,22 @@ object MatrixRepository {
                 // overlay already guards rebuilds — INGEST-DERIVED-PLAN C).
                 if (flagsOnlyWake && lastRoomsMap != null && roomListCache.isNotEmpty()) {
                     flagsOnlyWake = false
-                    roomListRefreshTracker.track {
-                        runCatching {
-                            val fastFlags = roomFlagsByRoom(c, lastRoomsMap!!)
-                            for ((key, entry) in roomListCache) {
-                                val f = fastFlags[key] ?: continue
-                                roomListCache[key] = entry.copy(
-                                    room = entry.room.copy(
-                                        pinned = f.pinned,
-                                        archived = f.archived,
-                                        muted = f.muted,
-                                    ),
-                                )
-                            }
-                            publishRoomList()
+                    val flagsToken = roomListRefreshTracker.begin()
+                    runCatching {
+                        val fastFlags = roomFlagsByRoom(c, lastRoomsMap!!)
+                        for ((key, entry) in roomListCache) {
+                            val f = fastFlags[key] ?: continue
+                            roomListCache[key] = entry.copy(
+                                room = entry.room.copy(
+                                    pinned = f.pinned,
+                                    archived = f.archived,
+                                    muted = f.muted,
+                                ),
+                            )
                         }
+                        publishRoomList()
                     }
+                    roomListRefreshTracker.end(flagsToken)
                 }
                 // After the initial crawl the flags-only re-stamp above is the
                 // whole pass — no steady-state crawl (INGEST-DERIVED-PLAN
@@ -8282,103 +8270,104 @@ object MatrixRepository {
                     }
                     continue
                 }
-                roomListRefreshTracker.track {
-                    try {
-                        val rooms = withTimeoutOrNull(ROOMS_BUDGET_MS) { c.room.getAll().first() }
-                            ?: emptyMap()
-                        lastRoomsMap = rooms
-                        val passDeadline = android.os.SystemClock.elapsedRealtime() + ROOM_LIST_PASS_BUDGET_MS
-                        // Collect each room's current state (the store cache is warm,
-                        // so these emit immediately) newest-first; rooms still loading
-                        // are retried on the next pass.
-                        val loaded = mutableListOf<Pair<RoomId, MatrixRoom>>()
-                        // Rotating coverage: start this pass's collect at
-                        // [roomIterationCursor] instead of the map's front, so rooms
-                        // past the budget on one pass are visited on the next.
-                        val entries = rooms.entries.toList()
-                        val rotated = entries.drop(roomIterationCursor) + entries.take(roomIterationCursor)
-                        var visited = 0
-                        for ((roomId, roomFlow) in rotated) {
-                            visited++
-                            if (android.os.SystemClock.elapsedRealtime() >= passDeadline) break
-                            val room = withTimeoutOrNull(ROOM_LIST_ROOM_BUDGET_MS) {
-                                roomFlow.filterNotNull().first()
-                            }
-                            if (room == null) continue
-                            // Membership filter: only rooms the user is in appear in
-                            // the list. Left rooms (bridge re-link / network
-                            // disconnect artifacts) are pruned here — before this
-                            // they were dropped from `loaded` but never removed from
-                            // roomListCache, so a disconnected-then-reconnected
-                            // network left the old rooms listed next to the fresh
-                            // ones Beeper creates (the duplicate-room bug).
-                            if (room.membership != Membership.JOIN) {
-                                roomListCache.remove(roomId.full)
-                                continue
-                            }
-                            loaded += roomId to room
+                val crawlToken = roomListRefreshTracker.begin()
+                try {
+                    val rooms = withTimeoutOrNull(ROOMS_BUDGET_MS) { c.room.getAll().first() }
+                        ?: emptyMap()
+                    lastRoomsMap = rooms
+                    val passDeadline = android.os.SystemClock.elapsedRealtime() + ROOM_LIST_PASS_BUDGET_MS
+                    // Collect each room's current state (the store cache is warm,
+                    // so these emit immediately) newest-first; rooms still loading
+                    // are retried on the next pass.
+                    val loaded = mutableListOf<Pair<RoomId, MatrixRoom>>()
+                    // Rotating coverage: start this pass's collect at
+                    // [roomIterationCursor] instead of the map's front, so rooms
+                    // past the budget on one pass are visited on the next.
+                    val entries = rooms.entries.toList()
+                    val rotated = entries.drop(roomIterationCursor) + entries.take(roomIterationCursor)
+                    var visited = 0
+                    for ((roomId, roomFlow) in rotated) {
+                        visited++
+                        if (android.os.SystemClock.elapsedRealtime() >= passDeadline) break
+                        val room = withTimeoutOrNull(ROOM_LIST_ROOM_BUDGET_MS) {
+                            roomFlow.filterNotNull().first()
                         }
-                        roomIterationCursor = if (entries.isEmpty()) 0 else (roomIterationCursor + visited) % entries.size
-                        // Crawl done = a wrap over a STABLE map (see
-                        // [lastCrawlMapSize]): a wrap over a still-growing
-                        // snapshot starts another rotation instead.
-                        if (roomIterationCursor == 0) {
-                            if (entries.size == lastCrawlMapSize) initialRoomCrawlDone = true
-                            lastCrawlMapSize = entries.size
+                        if (room == null) continue
+                        // Membership filter: only rooms the user is in appear in
+                        // the list. Left rooms (bridge re-link / network
+                        // disconnect artifacts) are pruned here — before this
+                        // they were dropped from `loaded` but never removed from
+                        // roomListCache, so a disconnected-then-reconnected
+                        // network left the old rooms listed next to the fresh
+                        // ones Beeper creates (the duplicate-room bug).
+                        if (room.membership != Membership.JOIN) {
+                            roomListCache.remove(roomId.full)
+                            continue
                         }
-                        loaded.sortByDescending { it.second.lastRelevantEventTimestamp?.toEpochMilliseconds() ?: 0L }
-                        // An unverified device can't decrypt incoming messages, so the
-                        // server-computed unread counts are meaningless there (those
-                        // events never even notify). Suppress them until verified.
-                        val verified = isDeviceVerified(c)
-                        // Per-network labels from Beeper's spaces (m.space.child).
-                        // Built from the FULL room map (cached) — the budget-bound
-                        // loaded subset may not include the (older) space rooms.
-                        val (networks, communities) = networkByRoom(c, rooms)
-                        // Pinned/archived/muted per room (m.favourite tag, Beeper
-                        // inbox.done account data, global push rules) — cached
-                        // like the network map.
-                        val flags = roomFlagsByRoom(c, rooms)
-                        // Bridge contact lists (Beeper provision API): pre-fetch
-                        // per bridge so the row resolve below is a pure cache hit —
-                        // a network fetch can't sit inside the per-room deadline
-                        // (the pass would stall on the first room of each bridge).
-                        // Lazy + TTL-cached, skipped when the deadline is near.
-                        for (bridgeId in loaded.mapNotNull { contactIdOf(it.second)?.let(::bridgeIdOf) }.distinct()) {
-                            if (android.os.SystemClock.elapsedRealtime() >= passDeadline) break
-                            bridgeContacts(c, bridgeId)
-                        }
-                        seedRoomList(loaded, verified, networks, communities, flags)
-                        // Every joined room gets a preview attempt (rooms beyond the
-                        // preview window showed no latest message at all).
-                        // The per-pass budget + the encrypted-room retry backoff keep
-                        // it cheap: decrypted reads are milliseconds, still-encrypted
-                        // rooms back off for a minute, and each pass stops at the
-                        // deadline — the rest finish on the next pass.
-                        for ((roomId, room) in loaded) {
-                            if (android.os.SystemClock.elapsedRealtime() >= passDeadline) break
-                            // Sync-ingest gate: the per-room preview resolves are
-                            // the pass's heaviest store work — yield mid-pass too
-                            // (the pass deadline still bounds the crawl overall).
-                            yieldToSyncIngest()
-                            resolveRoomListEntry(
-                                c, roomId, room, nameMemo,
-                                verified = verified,
-                                networks = networks,
-                                communities = communities,
-                                flags = flags,
-                            )
-                        }
-                        // Publish the resolved list — the store serves every page,
-                        // so there is no eager message-page precompute anymore.
-                        publishRoomList()
-                    } catch (e: Exception) {
-                        android.util.Log.w(
-                            TAG,
-                            "room list resolver pass failed: ${e.toString()}" +
-                                "\n${e.stackTraceToString().lineSequence().take(6).joinToString("\n")}",
+                        loaded += roomId to room
+                    }
+                    roomIterationCursor = if (entries.isEmpty()) 0 else (roomIterationCursor + visited) % entries.size
+                    // Crawl done = a wrap over a STABLE map (see
+                    // [lastCrawlMapSize]): a wrap over a still-growing
+                    // snapshot starts another rotation instead.
+                    if (roomIterationCursor == 0) {
+                        if (entries.size == lastCrawlMapSize) initialRoomCrawlDone = true
+                        lastCrawlMapSize = entries.size
+                    }
+                    loaded.sortByDescending { it.second.lastRelevantEventTimestamp?.toEpochMilliseconds() ?: 0L }
+                    // An unverified device can't decrypt incoming messages, so the
+                    // server-computed unread counts are meaningless there (those
+                    // events never even notify). Suppress them until verified.
+                    val verified = isDeviceVerified(c)
+                    // Per-network labels from Beeper's spaces (m.space.child).
+                    // Built from the FULL room map (cached) — the budget-bound
+                    // loaded subset may not include the (older) space rooms.
+                    val (networks, communities) = networkByRoom(c, rooms)
+                    // Pinned/archived/muted per room (m.favourite tag, Beeper
+                    // inbox.done account data, global push rules) — cached
+                    // like the network map.
+                    val flags = roomFlagsByRoom(c, rooms)
+                    // Bridge contact lists (Beeper provision API): pre-fetch
+                    // per bridge so the row resolve below is a pure cache hit —
+                    // a network fetch can't sit inside the per-room deadline
+                    // (the pass would stall on the first room of each bridge).
+                    // Lazy + TTL-cached, skipped when the deadline is near.
+                    for (bridgeId in loaded.mapNotNull { contactIdOf(it.second)?.let(::bridgeIdOf) }.distinct()) {
+                        if (android.os.SystemClock.elapsedRealtime() >= passDeadline) break
+                        bridgeContacts(c, bridgeId)
+                    }
+                    seedRoomList(loaded, verified, networks, communities, flags)
+                    // Every joined room gets a preview attempt (rooms beyond the
+                    // preview window showed no latest message at all).
+                    // The per-pass budget + the encrypted-room retry backoff keep
+                    // it cheap: decrypted reads are milliseconds, still-encrypted
+                    // rooms back off for a minute, and each pass stops at the
+                    // deadline — the rest finish on the next pass.
+                    for ((roomId, room) in loaded) {
+                        if (android.os.SystemClock.elapsedRealtime() >= passDeadline) break
+                        // Sync-ingest gate: the per-room preview resolves are
+                        // the pass's heaviest store work — yield mid-pass too
+                        // (the pass deadline still bounds the crawl overall).
+                        yieldToSyncIngest()
+                        resolveRoomListEntry(
+                            c, roomId, room, nameMemo,
+                            verified = verified,
+                            networks = networks,
+                            communities = communities,
+                            flags = flags,
                         )
                     }
+                    // Publish the resolved list — the store serves every page,
+                    // so there is no eager message-page precompute anymore.
+                    publishRoomList()
+                } catch (e: Exception) {
+                    android.util.Log.w(
+                        TAG,
+                        "room list resolver pass failed: ${e.toString()}" +
+                            "\n${e.stackTraceToString().lineSequence().take(6).joinToString("\n")}",
+                    )
+                } finally {
+                    roomListRefreshTracker.end(crawlToken)
                 }
                 // Battery: while the screen is off, coalesce the
                 // resolver's dirty-loop — the room list only needs to be fresh
@@ -8650,33 +8639,34 @@ object MatrixRepository {
         }
         delay(NETWORK_HEAL_RETRY_MS)
         if (client !== c) return
-        val needsRetry = roomListRefreshTracker.track {
-            yieldToSyncIngest()
-            val rooms = withTimeoutOrNull(ROOMS_BUDGET_MS) { c.room.getAll().first() }
-                ?: return@track true
-            val (networks, communities) = runCatching { networkByRoom(c, rooms) }
-                .getOrDefault(emptyMap<String, String>() to emptyMap())
-            if (networks.isEmpty()) return@track true
-            var changed = 0
-            for ((key, entry) in roomListCache) {
-                val n = networks[key] ?: continue
-                val com = communities[key]
-                if (n != entry.room.network || (com != null && com != entry.room.community)) {
-                    roomListCache[key] = entry.copy(
-                        room = entry.room.copy(network = n, community = com ?: entry.room.community),
-                    )
-                    changed++
-                }
-            }
-            if (changed > 0) {
-                android.util.Log.d(TAG, "room list: network heal re-stamped $changed row(s)")
-                publishRoomList()
-            }
-            false
+        val healToken = roomListRefreshTracker.begin()
+        yieldToSyncIngest()
+        val rooms = withTimeoutOrNull(ROOMS_BUDGET_MS) { c.room.getAll().first() } ?: run {
+            roomListRefreshTracker.end(healToken)
+            healNetworkLabels(c, attempt + 1); return
         }
-        if (needsRetry) {
-            healNetworkLabels(c, attempt + 1)
+        val (networks, communities) = runCatching { networkByRoom(c, rooms) }
+            .getOrDefault(emptyMap<String, String>() to emptyMap())
+        if (networks.isEmpty()) {
+            roomListRefreshTracker.end(healToken)
+            healNetworkLabels(c, attempt + 1); return
         }
+        var changed = 0
+        for ((key, entry) in roomListCache) {
+            val n = networks[key] ?: continue
+            val com = communities[key]
+            if (n != entry.room.network || (com != null && com != entry.room.community)) {
+                roomListCache[key] = entry.copy(
+                    room = entry.room.copy(network = n, community = com ?: entry.room.community),
+                )
+                changed++
+            }
+        }
+        if (changed > 0) {
+            android.util.Log.d(TAG, "room list: network heal re-stamped $changed row(s)")
+            publishRoomList()
+        }
+        roomListRefreshTracker.end(healToken)
     }
 
     private suspend fun networkByRoom(
