@@ -32,7 +32,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lightphone.chats.ChatClient
 import com.lightphone.chats.ChatSettings
+import com.lightphone.chats.ContextMenuAction
 import com.lightphone.chats.R
+import com.lightphone.chats.resolveContextMenuActions
 import com.thelightphone.sdk.ui.LightText
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightThemeTokens
@@ -95,6 +97,7 @@ fun ContextWindowOverlay(
     onRemoveReaction: () -> Unit,
     onEdit: () -> Unit,
     onUnsend: () -> Unit,
+    onDiscard: () -> Unit,
     onReply: () -> Unit,
     onCopy: () -> Unit,
     onDismiss: () -> Unit,
@@ -142,50 +145,27 @@ fun ContextWindowOverlay(
                 val copyText = message.caption
                     ?.takeIf { message.body.startsWith("[") && message.body.endsWith("]") }
                     ?: message.body
-                val rows: List<Pair<String, () -> Unit>> = buildList {
-                    when {
-                        // Own message: the message controls, each only while the
-                        // row still allows it (bridge caps / window) — no reply
-                        // to self (feedback 2026-09-09).
-                        message.isMine -> {
-                            if (message.canEdit) add("EDIT" to { onEdit(); onDismiss() })
-                            if (copyText.isNotBlank() &&
-                                message.contentType !in MEDIA_CONTENT_TYPES
-                            ) {
-                                add("COPY" to { ChatClient.copyToClipboard(copyText); onCopy(); onDismiss() })
-                            }
-                            if (message.canUnsend) add("UNSEND" to { onUnsend(); onDismiss() })
-                        }
-                        // Received: LIKE / REPLY / REACT … / COPY last (feedback
-                        // 2026-09-09). Reactions off (Features): the LIKE/REACT
-                        // rows drop entirely (feedback 2026-09-22).
-                        else -> {
-                            if (reactionsOn) {
-                                // LIKE is the ❤️ shortcut; once the message carries
-                                // the reader's own reaction it is redundant — and a
-                                // no-op (setReaction replaces, one own reaction at a
-                                // time) — so the row is dropped and EDIT REACTION /
-                                // REMOVE REACTION below take its place (LP3 feedback
-                                // 2026-09-12).
-                                if (ownReaction == null) {
-                                    add("LIKE" to { onLike(); onDismiss() })
-                                }
-                            }
-                            add("REPLY" to { onReply(); onDismiss() })
-                            if (reactionsOn) {
-                                if (ownReaction == null) {
-                                    add("REACT" to { level = ContextLevel.Reactions })
-                                } else {
-                                    add("EDIT REACTION" to { level = ContextLevel.Reactions })
-                                    add("REMOVE REACTION" to { onRemoveReaction(); onDismiss() })
-                                }
-                            }
-                            if (copyText.isNotBlank() &&
-                                message.contentType !in MEDIA_CONTENT_TYPES
-                            ) {
-                                add("COPY" to { ChatClient.copyToClipboard(copyText); onCopy(); onDismiss() })
-                            }
-                        }
+                val actions = resolveContextMenuActions(
+                    messageId = message.id,
+                    isMine = message.isMine,
+                    contentType = message.contentType,
+                    copyText = copyText,
+                    canEdit = message.canEdit,
+                    canUnsend = message.canUnsend,
+                    reactionsOn = reactionsOn,
+                    ownReaction = ownReaction,
+                )
+                val rows: List<Pair<String, () -> Unit>> = actions.map { action ->
+                    action.label to when (action) {
+                        ContextMenuAction.EDIT -> { { onEdit(); onDismiss() } }
+                        ContextMenuAction.COPY -> { { ChatClient.copyToClipboard(copyText); onCopy(); onDismiss() } }
+                        ContextMenuAction.UNSEND -> { { onUnsend(); onDismiss() } }
+                        ContextMenuAction.DISCARD -> { { onDiscard(); onDismiss() } }
+                        ContextMenuAction.LIKE -> { { onLike(); onDismiss() } }
+                        ContextMenuAction.REPLY -> { { onReply(); onDismiss() } }
+                        ContextMenuAction.REACT -> { { level = ContextLevel.Reactions } }
+                        ContextMenuAction.EDIT_REACTION -> { { level = ContextLevel.Reactions } }
+                        ContextMenuAction.REMOVE_REACTION -> { { onRemoveReaction(); onDismiss() } }
                     }
                 }
                 Column(

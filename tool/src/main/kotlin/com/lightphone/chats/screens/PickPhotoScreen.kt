@@ -1,6 +1,5 @@
 package com.lightphone.chats.screens
 
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -27,13 +26,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import com.lightphone.chats.AndroidPhotoCodec
+import com.lightphone.chats.BuildConfig
 import com.lightphone.chats.ChatClient
 import com.lightphone.chats.MAX_GALLERY_PHOTOS
 import com.lightphone.chats.PhotoPermissionState
-import com.lightphone.chats.buildPhotoPayload
+import com.lightphone.chats.encodePhotoFromStreams
 import com.lightphone.chats.mapGalleryItems
 import com.lightphone.chats.resolvePhotoPermission
-import com.lightphone.chats.server.MatrixRepository
 import com.thelightphone.sdk.LightMedia
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -67,8 +67,8 @@ import kotlinx.coroutines.withContext
  * LightScreen photo picker for attaching an image to [roomId].
  *
  * Uses [SealedLightContext.media] to list device images and decode thumbnails,
- * requests READ_MEDIA_IMAGES via the SDK permission flow, compresses the chosen
- * image off the main thread, and sends it through [ChatClient.sendPhoto].
+ * requests READ_MEDIA_IMAGES via the SDK permission flow, streams downsampled
+ * EXIF-oriented JPEG encoding off the main thread, and sends via [ChatClient.sendPhoto].
  */
 class PickPhotoScreen(
     sealedActivity: SealedLightActivity,
@@ -92,6 +92,7 @@ class PickPhotoScreen(
         val photos = viewModel.photos.value
         val sendingItemId = viewModel.sendingItemId.value
         val sendError = viewModel.sendError.value
+        val failedItem = viewModel.failedItem.value
         val sending = sendingItemId != null
 
         LightTheme(colors = themeColors) {
@@ -109,12 +110,22 @@ class PickPhotoScreen(
                     center = LightTopBarCenter.Text("Photos"),
                 )
                 if (sendError != null && !sending) {
+                    val canRetry = failedItem != null
                     LightText(
                         text = sendError,
                         variant = LightTextVariant.Detail,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 2f.gridUnitsAsDp(), vertical = 8.dp),
+                            .then(
+                                if (canRetry) {
+                                    Modifier.lightClickable(
+                                        onClick = { viewModel.retryFailedPick { goBack() } },
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(horizontal = 2f.gridUnitsAsDp(), vertical = 12.dp),
                     )
                 }
                 Box(
@@ -242,6 +253,7 @@ class PickPhotoViewModel(
     val photos = mutableStateOf<List<LightMedia.Item.Image>>(emptyList())
     val sendingItemId = mutableStateOf<Long?>(null)
     val sendError = mutableStateOf<String?>(null)
+    val failedItem = mutableStateOf<LightMedia.Item.Image?>(null)
 
     private var permissionLauncher: PermissionRequestLauncher? = null
     private var awaitingPermission = false
@@ -280,16 +292,21 @@ class PickPhotoViewModel(
         viewModelScope.launch {
             val result = checkPermission(PickPhotoScreen.PERMISSION).getOrNull()?.permissionResult
             if (result == null) {
-                // LightOS permission service unreachable; fall back to probing
-                // MediaStore directly so an OS-granted permission still loads.
-                val probed = loadGalleryItems()
-                if (probed.isNotEmpty()) {
-                    photos.value = probed
-                    loadingPhotos.value = false
-                    permissionState.value = PhotoPermissionState.Granted
-                } else {
-                    permissionState.value = PhotoPermissionState.Denied
+                // In release builds never bypass the SDK permission check.
+                // On a debug emulator without com.lightos installed, Android
+                // Context.checkSelfPermission is plugin-blocked in tool code,
+                // so debug builds fall back to checking whether MediaStore
+                // exposes images (empty when READ_MEDIA_IMAGES is not granted).
+                if (BuildConfig.DEBUG) {
+                    val probed = loadGalleryItems()
+                    if (probed.isNotEmpty()) {
+                        photos.value = probed
+                        loadingPhotos.value = false
+                        permissionState.value = PhotoPermissionState.Granted
+                        return@launch
+                    }
                 }
+                permissionState.value = PhotoPermissionState.Denied
                 return@launch
             }
             val granted = result == LightServiceMethod.GetPermission.Result.Granted
@@ -317,6 +334,7 @@ class PickPhotoViewModel(
     private fun loadPhotos() {
         loadingPhotos.value = true
         sendError.value = null
+        failedItem.value = null
         viewModelScope.launch {
             photos.value = loadGalleryItems()
             loadingPhotos.value = false
@@ -337,7 +355,14 @@ class PickPhotoViewModel(
         return mapGalleryItems(loaded, MAX_GALLERY_PHOTOS)
     }
 
-    /** Reads, compresses, and sends [item] off the main thread; calls [onSent] on success. */
+    /** Retries sending the last photo whose upload failed. */
+    fun retryFailedPick(onSent: () -> Unit) {
+        val item = failedItem.value ?: return
+        android.util.Log.i(TAG, "Retrying photo send: id=${item.id} name=${item.name}")
+        pickPhoto(item, onSent)
+    }
+
+    /** Streams downsampled EXIF-oriented JPEG encode and sends [item] off the main thread. */
     fun pickPhoto(item: LightMedia.Item.Image, onSent: () -> Unit) {
         if (sendingItemId.value != null) return
         sendingItemId.value = item.id
@@ -345,14 +370,16 @@ class PickPhotoViewModel(
         viewModelScope.launch {
             val sent = withContext(Dispatchers.IO) {
                 try {
-                    val rawBytes = lightContext.media.readItem(item) { input -> input.readBytes() }
-                        ?: return@withContext false
-                    val payload = buildPhotoPayload(
-                        rawBytes = rawBytes,
+                    val payload = encodePhotoFromStreams(
                         fileName = item.name,
-                        compress = MatrixRepository::compressImage,
-                        decodeDimensions = ::decodeImageDimensions,
-                    ) ?: return@withContext false
+                        codec = AndroidPhotoCodec,
+                    ) { block ->
+                        lightContext.media.readItem(item) { input -> block(input) }
+                    } ?: return@withContext false
+                    android.util.Log.i(
+                        TAG,
+                        "Encoded photo: name=${payload.fileName} ${payload.width}x${payload.height} bytes=${payload.jpeg.size}",
+                    )
                     ChatClient.sendPhoto(roomId, payload)
                 } catch (e: CancellationException) {
                     throw e
@@ -363,8 +390,10 @@ class PickPhotoViewModel(
             }
             sendingItemId.value = null
             if (sent) {
+                failedItem.value = null
                 onSent()
             } else {
+                failedItem.value = item
                 sendError.value = "Couldn't send photo — tap to retry."
             }
         }
@@ -372,15 +401,5 @@ class PickPhotoViewModel(
 
     companion object {
         private const val TAG = "PickPhoto"
-
-        private fun decodeImageDimensions(bytes: ByteArray): Pair<Int, Int>? {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            return if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                bounds.outWidth to bounds.outHeight
-            } else {
-                null
-            }
-        }
     }
 }

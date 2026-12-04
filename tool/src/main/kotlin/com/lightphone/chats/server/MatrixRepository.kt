@@ -5676,6 +5676,27 @@ object MatrixRepository {
     }
 
     /**
+     * Cancels a pending or failed outbox send for [transactionId], retires its
+     * optimistic pending-echo entry, and updates the thread page and room list
+     * so the discarded row disappears.
+     */
+    suspend fun cancelSend(roomId: String, transactionId: String): Boolean {
+        val c = client ?: return false
+        val matrixRoomId = RoomId(roomId)
+        val cancelled = runCatching {
+            c.room.cancelSendMessage(matrixRoomId, transactionId)
+            true
+        }.getOrDefault(false)
+        if (!cancelled) return false
+        retirePendingEcho(roomId, transactionId)
+        bumpMessagePageRevision(roomId)
+        runCatching {
+            c.room.getById(matrixRoomId).firstOrNull()?.let { publishRoomRowNow(c, matrixRoomId, it) }
+        }
+        return true
+    }
+
+    /**
      * Sends a reaction: an m.reaction annotation on [eventId].
      * Reactions are NOT in [RoomService]'s MessageBuilder DSL —
      * the raw API call is the path (same shapes verified against Trixnity

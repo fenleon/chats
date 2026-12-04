@@ -145,6 +145,13 @@ object ChatClient {
     }
 
     /**
+     * Cancels and discards a pending/failed local outbox send ([transactionId]
+     * is the "local-…" row's id without the prefix).
+     */
+    suspend fun cancelSend(roomId: String, transactionId: String): Boolean =
+        runCatching { MatrixRepository.cancelSend(roomId, transactionId) }.getOrDefault(false)
+
+    /**
      * Sends a reaction (an m.reaction annotation; [key] = the emoji) on a
      * message (Phase A, 2026-09-03). False when the repository rejected it.
      */

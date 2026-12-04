@@ -51,11 +51,15 @@ import androidx.lifecycle.viewModelScope
 import com.lightphone.chats.ChatClient
 import com.lightphone.chats.ChatSettings
 import com.lightphone.chats.MediaLoader
+import com.lightphone.chats.MissingImageTapAction
 import com.lightphone.chats.Snapshots
 import com.lightphone.chats.contactIdentifier
 import com.lightphone.chats.dayOf
 import com.lightphone.chats.formatMessageTime
 import com.lightphone.chats.formattedMessage
+import com.lightphone.chats.isLocalMessageId
+import com.lightphone.chats.localTransactionId
+import com.lightphone.chats.resolveMissingImageTapAction
 import com.lightphone.chats.server.MatrixRepository
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -801,9 +805,22 @@ class ThreadViewModel(
      * lands, or the label stays if the retry can't succeed.
      */
     fun retrySend(message: ChatsMethods.GetMessages.Message) {
-        if (!message.id.startsWith(LOCAL_ROW_PREFIX)) return
+        val txnId = localTransactionId(message.id) ?: return
         viewModelScope.launch {
-            ChatClient.retrySend(room.id, message.id.removePrefix(LOCAL_ROW_PREFIX))
+            ChatClient.retrySend(room.id, txnId)
+        }
+    }
+
+    /**
+     * Discards a locally pending or failed outbox send (`local-<txnId>`):
+     * removes it from local thread state and cancels the Trixnity outbox entry.
+     */
+    fun discardLocalMessage(message: ChatsMethods.GetMessages.Message) {
+        val txnId = localTransactionId(message.id) ?: return
+        pendingMessages.removeAll { it.id == message.id }
+        messages.value = messages.value.filterNot { it.id == message.id }
+        viewModelScope.launch {
+            ChatClient.cancelSend(room.id, txnId)
         }
     }
 
@@ -1716,6 +1733,7 @@ class ThreadScreen(
                 onRemoveReaction = { contextTarget?.let { viewModel.removeReaction(it) } },
                 onEdit = { contextTarget?.let { openComposer(edit = it) } },
                 onUnsend = { contextTarget?.let { unsendConfirm = it } },
+                onDiscard = { contextTarget?.let { viewModel.discardLocalMessage(it) } },
                 onReply = { contextTarget?.let { openComposer(reply = it) } },
                 onCopy = { copyFlash = true },
                 onDismiss = { contextMessage = null },
@@ -2151,7 +2169,7 @@ private fun MessageRow(
         val bodyMaxWidthPx = with(LocalDensity.current) {
             (maxWidth * MESSAGE_WIDTH_FRACTION).toPx().roundToInt()
         }
-        val inFlight = message.id.startsWith(LOCAL_ROW_PREFIX)
+        val inFlight = isLocalMessageId(message.id)
         val failed = message.sendStatus?.startsWith("FAIL_") == true
         // Locally-failed rows (the outbox recorded a send error, txn still
         // pending) are tappable — tap re-sends the same transaction
@@ -2173,12 +2191,30 @@ private fun MessageRow(
             modifier = Modifier
                 .fillMaxWidth(MESSAGE_WIDTH_FRACTION)
                 .align(if (message.isMine) Alignment.CenterEnd else Alignment.CenterStart)
-                // A locally-failed send re-sends when tapped; the
-                // tap target is the row's bubble area, like the image/audio
-                // rows' own clickables.
+                // Local pending/failed rows: long-press opens DISCARD, and a
+                // locally-failed row also resends on tap. Bridge-failed sent
+                // text rows resend as a new message on tap.
                 .then(
                     when {
-                        retryable -> Modifier.lightClickable(onClick = { onRetrySend(message) })
+                        inFlight -> {
+                            val gestureMessage by rememberUpdatedState(message)
+                            val isRetryable by rememberUpdatedState(retryable)
+                            val buzz = rememberHapticBuzz()
+                            Modifier.pointerInput(message.id) {
+                                detectTapGestures(
+                                    onTap = {
+                                        if (isRetryable) {
+                                            buzz()
+                                            onRetrySend(gestureMessage)
+                                        }
+                                    },
+                                    onLongPress = {
+                                        buzz()
+                                        onOpenContext(gestureMessage)
+                                    },
+                                )
+                            }
+                        }
                         retryableNew && !resendExhausted -> Modifier.lightClickable(onClick = { onResendAsNew(message) })
                         else -> Modifier
                     },
@@ -2298,16 +2334,19 @@ private fun MessageRow(
             // Media rows open the context window on long-press — received rows always (LIKE/REACT [+ SAVE on
             // images]), own rows only while the bridge still allows an unsend
             // (canEdit never applies to media; otherwise no panel at all).
-            val contextGesture = if (!message.isMine || message.canUnsend) {
+            val contextGesture = if (!message.isMine || inFlight || message.canUnsend) {
                 { onOpenContext(message) }
+            } else null
+            val imageRetrySend: (() -> Unit)? = if (retryable) {
+                { onRetrySend(message) }
             } else null
             if (message.contentType == "image") {
                 ForwardedMediaRow(message, caption = message.caption) {
-                    ImageMessageContent(message, media, onOpenImage, contextGesture)
+                    ImageMessageContent(message, media, onOpenImage, contextGesture, imageRetrySend)
                 }
             } else if (message.contentType == "video") {
                 ForwardedMediaRow(message, caption = message.caption) {
-                    ImageMessageContent(message, media, onOpenImage, contextGesture)
+                    ImageMessageContent(message, media, onOpenImage, contextGesture, imageRetrySend)
                 }
             } else if (message.contentType == "audio") {
                 ForwardedMediaRow(message, caption = message.caption) {
@@ -2616,6 +2655,7 @@ private fun ImageMessageContent(
     media: MediaState,
     onOpenImage: ((ByteArray) -> Unit)?,
     onOpenContext: (() -> Unit)?,
+    onRetrySend: (() -> Unit)? = null,
 ) {
     // The toggle is part of the key: flipping "Mobile data downloads" (or
     // moving off cellular) re-attempts rows that were skipped as Wi-Fi-only.
@@ -2655,16 +2695,46 @@ private fun ImageMessageContent(
     // so without this the captured lambdas kept the first-composed snapshot.
     val currentOnOpenImage by rememberUpdatedState(onOpenImage)
     val currentOnOpenContext by rememberUpdatedState(onOpenContext)
+    val currentOnRetrySend by rememberUpdatedState(onRetrySend)
     val buzz = rememberHapticBuzz()
     if (bytes == null || image == null) {
-        // Still loading, or the media can't be fetched/decoded (e.g.
-        // still-encrypted): fall back to the row text ("[Photo]" or the file
-        // name). A failed/skipped fetch (no bytes) is worth one more tap —
-        // re-run it without leaving the thread. Decode failures (bytes but no bitmap) stay
-        // dead text; re-fetching would not help.
-        val bodyModifier =
-            if (bytes == null) Modifier.lightClickable(onClick = { retry++ })
-            else Modifier
+        // Fallback row text while loading, on media fetch failure, or for a
+        // local pending/failed photo. Locally failed photos resend on tap
+        // instead of swallowing the gesture with a media refetch; non-local
+        // rows with missing bytes still retry fetching media; long-press
+        // opens the context menu (DISCARD on local rows).
+        val tapAction = resolveMissingImageTapAction(
+            messageId = message.id,
+            sendStatus = message.sendStatus,
+            hasBytes = bytes != null,
+        )
+        val bodyModifier = if (tapAction != MissingImageTapAction.None || onOpenContext != null) {
+            Modifier.pointerInput(message.id, tapAction) {
+                detectTapGestures(
+                    onTap = {
+                        when (tapAction) {
+                            MissingImageTapAction.ResendLocal -> {
+                                buzz()
+                                currentOnRetrySend?.invoke()
+                            }
+                            MissingImageTapAction.RefetchMedia -> {
+                                buzz()
+                                retry++
+                            }
+                            MissingImageTapAction.None -> Unit
+                        }
+                    },
+                    onLongPress = {
+                        currentOnOpenContext?.let { open ->
+                            buzz()
+                            open()
+                        }
+                    },
+                )
+            }
+        } else {
+            Modifier
+        }
         LightText(
             text = message.body,
             variant = LightTextVariant.Paragraph,
