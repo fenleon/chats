@@ -1,6 +1,7 @@
 package com.lightphone.chats.server
 
 import com.lightphone.chats.ChatsMethods
+import com.lightphone.chats.TypingIndicator
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.webkit.MimeTypeMap
@@ -961,6 +962,7 @@ object MatrixRepository {
         inProcessSyncJob?.cancel()
         inProcessSyncJob = null
         inProcessSyncRunning = false
+        _typingUsers.value = emptyMap()
         setConnectionState(ChatConnectionState.Connecting)
     }
 
@@ -2184,6 +2186,7 @@ object MatrixRepository {
             // re-observes (the attach path cancels + re-registers anyway).
             notificationWatcherJobs.forEach { it.cancel() }
             notificationWatcherJobs.clear()
+            _typingUsers.value = emptyMap()
             inProcessSyncJob?.cancel()
             inProcessSyncJob = null
             inProcessSyncRunning = false
@@ -7820,6 +7823,13 @@ object MatrixRepository {
     private val _roomFlags = MutableStateFlow<Map<String, RoomFlags>>(emptyMap())
     val roomFlags: StateFlow<Map<String, RoomFlags>> = _roomFlags.asStateFlow()
 
+    /**
+     * Current incoming typing display names per room (`roomId.full` -> sorted display names),
+     * excluding the local user. Empty when no Matrix client is started.
+     */
+    private val _typingUsers = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val typingUsers: StateFlow<Map<String, List<String>>> = _typingUsers.asStateFlow()
+
     private fun bumpRoomFlagsRevision() {
         roomFlagsRevision++
         _roomFlags.value = roomFlagsCache + roomFlagsOverlay
@@ -9546,36 +9556,23 @@ object MatrixRepository {
     // updates, this filter stops receiving theirs — and the timeline limit
     // bounds each room's per-sync window. Trixnity's applyDefaultFilter
     // merges over it, keeping lazy-load members + the event-type whitelists.
-    // Ephemeral slimming: applyDefaultFilter REPLACES types with
-    // its own whitelist, so narrowing must go through notTypes, which
-    // survives the merge. Nothing renders incoming typing (the composer only
-    // sends it), and it is the noisiest per-sync element in active rooms —
-    // both filters drop m.typing. The syncOnce filter (background rounds +
-    // push wakes) used to also drop m.receipt — but reads on OTHER devices
-    // only ever land through receipts, so dropping them left ownRead stale
-    // all night: rooms read elsewhere re-registered as unread and re-dinged
-    // old content on the next process start (09-14 ghost bursts + the
-    // stuck "Anni" badge). Receipts are quiet compared to typing — a round
-    // only carries rooms someone actually read. m.typing stays dropped.
+    // Ephemeral filtering: applyDefaultFilter replaces `types` with its own
+    // whitelist, so narrowing goes through `notTypes`, which survives the merge.
+    // Foreground long-poll ([fullSyncFilters]) receives m.typing and m.receipt.
+    // Background syncOnce rounds ([fullSyncOnceFilters]) keep m.typing dropped
+    // while keeping m.receipt so read positions from other devices stay fresh.
+    // [verificationSyncFilters] drops all ephemeral events (`notTypes = setOf("*")`).
     private val fullSyncFilters = Filters(
         presence = Filters.EventFilter(notTypes = setOf("*")),
         room = Filters.RoomFilter(
             timeline = Filters.RoomFilter.RoomEventFilter(limit = SYNC_TIMELINE_LIMIT),
-            ephemeral = Filters.RoomFilter.RoomEventFilter(notTypes = setOf("m.typing")),
         ),
     )
 
-    // SYNC-PERF-SPEC §Phase 1 lever 3 (without the room-state strip):
-    // stripping room state (`state = notTypes="*"`) is only safe while the
-    // DB already holds state from an earlier initial sync — but the initial
-    // sync can run under THIS filter: the
-    // verification-phase swap nulls the batch token, and a slow-sync round /
-    // push wake can win the queue and consume the one-shot initial sync.
-    // State
-    // DELTAS in background rounds are rare (name/membership changes) — keep
-    // state here so an initial sync is always correct. The ephemeral
-    // slimming (m.typing/m.receipt) stays. Invites are unaffected:
-    // rooms.invite carries stripped invite_state.
+    // Background and push-wake syncOnce filter: keeps room state so a one-shot
+    // initial sync under this filter stays complete, keeps m.receipt for cross-device
+    // read state, and drops m.typing. Invites are unaffected: rooms.invite carries
+    // stripped invite_state.
     private val fullSyncOnceFilters = Filters(
         presence = Filters.EventFilter(notTypes = setOf("*")),
         room = Filters.RoomFilter(
@@ -9725,6 +9722,7 @@ object MatrixRepository {
         observeLoginState(c)
         observeNotifications(c)
         observeSyncKeyRequests(c)
+        observeTyping(c)
         // Ingest-time projection (PLAN.md 2026-09-14, P0 shadow): materialize
         // RoomProjection rows at ingest; consumers still derive at read until
         // P1 flips them.
@@ -10136,6 +10134,45 @@ object MatrixRepository {
                 throw e
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "sync key-request observer ended: ${e.message}")
+            }
+        }
+        notificationWatcherJobs.add(job)
+    }
+
+    /**
+     * Collects `c.room.usersTyping` off the sync callback path, strips the local user,
+     * resolves display names from the local room-user store, and publishes them to [_typingUsers].
+     */
+    private fun observeTyping(c: MatrixClient) {
+        _typingUsers.value = emptyMap()
+        val job = scope.launch {
+            c.room.usersTyping.collectLatest { rawMap ->
+                val ownUserId = c.userId.full
+                val resolved = HashMap<String, List<String>>()
+                for ((roomId, content) in rawMap) {
+                    val otherIds = TypingIndicator.otherTypers(
+                        content.users.mapTo(HashSet()) { it.full },
+                        ownUserId,
+                    )
+                    if (otherIds.isEmpty()) continue
+                    val names = ArrayList<String>(otherIds.size)
+                    for (userIdStr in otherIds) {
+                        val userId = UserId(userIdStr)
+                        val displayName = try {
+                            senderNameOf(c, roomId, userId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            userId.localpart
+                        }
+                        names.add(displayName.takeIf { it.isNotBlank() } ?: userId.localpart.ifBlank { userId.full })
+                    }
+                    val sorted = TypingIndicator.sortDisplayNames(names)
+                    if (sorted.isNotEmpty()) {
+                        resolved[roomId.full] = sorted
+                    }
+                }
+                _typingUsers.value = resolved
             }
         }
         notificationWatcherJobs.add(job)

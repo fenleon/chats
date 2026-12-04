@@ -53,6 +53,7 @@ import com.lightphone.chats.ChatSettings
 import com.lightphone.chats.MediaLoader
 import com.lightphone.chats.MissingImageTapAction
 import com.lightphone.chats.Snapshots
+import com.lightphone.chats.TypingIndicator
 import com.lightphone.chats.contactIdentifier
 import com.lightphone.chats.dayOf
 import com.lightphone.chats.formatMessageTime
@@ -1418,6 +1419,14 @@ class ThreadScreen(
             messages.lastOrNull { it.id == ctx.id }
         }?.takeIf { it.contentType != "redacted" }
         val muted by viewModel.muted.collectAsState()
+        val typingNames by remember(room.id) {
+            MatrixRepository.typingUsers
+                .map { it[room.id].orEmpty() }
+                .distinctUntilChanged()
+        }.collectAsState(initial = MatrixRepository.typingUsers.value[room.id].orEmpty())
+        val typingLabel = remember(room.isDirect, typingNames) {
+            TypingIndicator.formatLabel(isDirect = room.isDirect, typerNames = typingNames)
+        }
         val showReadStatus by ChatSettings.showReadStatus.collectAsState()
         val downloadOverMobile by ChatSettings.downloadOverMobile.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
@@ -1555,6 +1564,9 @@ class ThreadScreen(
                     ),
                     rightButton = null,
                 )
+                if (typingLabel != null) {
+                    TypingIndicatorBar(typingLabel)
+                }
                 Box(modifier = Modifier.weight(1f)) {
                     when {
                         // Serve still in flight (loading or pending-seed): the
@@ -1929,6 +1941,20 @@ private fun DecryptionNotice(text: String) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 2f.gridUnitsAsDp(), vertical = 12.dp),
+    )
+}
+
+@Composable
+private fun TypingIndicatorBar(text: String) {
+    LightText(
+        text = text,
+        variant = LightTextVariant.Superfine,
+        align = TextAlign.Center,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2f.gridUnitsAsDp(), vertical = 4.dp),
     )
 }
 
