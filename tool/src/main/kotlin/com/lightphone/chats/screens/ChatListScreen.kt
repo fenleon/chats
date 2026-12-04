@@ -32,6 +32,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.lightphone.chats.ChatClient
 import com.lightphone.chats.ChatSettings
+import com.lightphone.chats.ListRefreshIndicator
+import com.lightphone.chats.RoomListRefreshTracker
 import com.lightphone.chats.Snapshots
 import com.lightphone.chats.contactIdentifier
 import com.lightphone.chats.formatRelativeTimestamp
@@ -77,6 +79,9 @@ class ChatListViewModel : LightViewModel<Unit>() {
 
     val rooms = MutableStateFlow<List<ChatsMethods.GetRooms.Room>>(emptyList())
     val loading = MutableStateFlow(true)
+    private val fetchTracker = RoomListRefreshTracker()
+    /** True while [refresh] (show-time or quiet roomList-triggered) is actively executing. */
+    val fetching: kotlinx.coroutines.flow.StateFlow<Boolean> = fetchTracker.refreshing
     val account = MutableStateFlow<ChatsMethods.GetAccountState.Response?>(null)
     val connection = MutableStateFlow<ChatsMethods.GetConnectionState.Response?>(null)
     /**
@@ -251,6 +256,7 @@ class ChatListViewModel : LightViewModel<Unit>() {
     fun refresh(quiet: Boolean = false) {
         // A new refresh supersedes an in-flight one (show + poll can overlap).
         refreshJob?.cancel()
+        val fetchToken = fetchTracker.begin()
         refreshJob = viewModelScope.launch {
             if (!quiet) loading.value = true
             try {
@@ -306,6 +312,8 @@ class ChatListViewModel : LightViewModel<Unit>() {
                 // "Loading…" (same guard as the thread, feedback 2026-08-19).
                 if (!quiet) loading.value = false
             }
+        }.also { job ->
+            job.invokeOnCompletion { fetchTracker.end(fetchToken) }
         }
     }
 
@@ -361,6 +369,8 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
     override fun Content() {
         val rooms by viewModel.rooms.collectAsState()
         val loading by viewModel.loading.collectAsState()
+        val listFetching by viewModel.fetching.collectAsState()
+        val roomListRefreshing by MatrixRepository.roomListRefreshing.collectAsState()
         val account by viewModel.account.collectAsState()
         val connection by viewModel.connection.collectAsState()
         val visibleCount by viewModel.visibleCount.collectAsState()
@@ -504,6 +514,33 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
             }
         }
 
+        val rawRefreshing = ListRefreshIndicator.isRefreshing(
+            roomListRefreshing = roomListRefreshing,
+            listFetchActive = listFetching,
+            connectionState = connection?.state,
+            loggedIn = account?.loggedIn,
+            hasRooms = rooms.isNotEmpty(),
+            loading = loading,
+        )
+        val loggedOut = account?.loggedIn == false || connection?.state == "logged_out"
+        var showRefreshing by remember { mutableStateOf(false) }
+        var refreshingShownAtMs by remember { mutableStateOf(0L) }
+        LaunchedEffect(rawRefreshing, loggedOut) {
+            if (loggedOut) {
+                showRefreshing = false
+            } else if (rawRefreshing) {
+                if (!showRefreshing) {
+                    delay(ListRefreshIndicator.SHOW_DELAY_MS)
+                    refreshingShownAtMs = android.os.SystemClock.elapsedRealtime()
+                    showRefreshing = true
+                }
+            } else if (showRefreshing) {
+                val shownForMs = android.os.SystemClock.elapsedRealtime() - refreshingShownAtMs
+                delay(ListRefreshIndicator.hideDelayMs(shownForMs))
+                showRefreshing = false
+            }
+        }
+
         LightTheme(colors = themeColors) {
             Box(modifier = Modifier.fillMaxSize()) {
                 Column(
@@ -521,14 +558,32 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                 val activeAccount = networkFilter
                 if (activeAccount != null) {
                     LightTopBar(
-                        center = LightTopBarCenter.Text(activeAccount),
+                        center = if (showRefreshing) {
+                            LightTopBarCenter.TwoLineDetail(
+                                line1 = activeAccount,
+                                line2 = ListRefreshIndicator.LABEL,
+                            )
+                        } else {
+                            LightTopBarCenter.Text(activeAccount)
+                        },
                     )
                 } else {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(2f.gridUnitsAsDp()),
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (showRefreshing) {
+                            LightText(
+                                text = ListRefreshIndicator.LABEL,
+                                variant = LightTextVariant.Superfine,
+                                align = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
                 Box(modifier = Modifier.weight(1f)) {
                     Column(modifier = Modifier.fillMaxSize()) {
