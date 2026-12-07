@@ -326,6 +326,9 @@ object MatrixRepository {
     private const val KEY_LAST_SYNC_OK_MS = "last_sync_ok_ms"
     private const val KEY_SYNC_FAILURES = "sync_failures"
     private const val KEY_LAST_READ_PREFIX = "last_read_"
+    /** Set while a verification swap hasn't confirmed its full initial sync;
+     *  the next client start then re-syncs from scratch ([migrateSyncFilterIfNeeded]). */
+    private const val KEY_FULL_RESYNC_PENDING = "full_resync_pending"
     private const val DB_NAME = "matrix_client"
     private const val MEDIA_DIR = "matrix_media"
 
@@ -975,6 +978,9 @@ object MatrixRepository {
             .edit()
             .putString(KEY_HOMESERVER, baseUrl)
             .putString(KEY_USER_ID, loginResult.userId.full)
+            // A fresh login uploads the current filters itself: mark the
+            // filter migration done so the first restart doesn't re-sync.
+            .putInt(syncFilterVersionKey(loginResult.userId.full), SYNC_FILTER_MAPPINGS_VERSION)
             // The token lives only in Trixnity's store, sealed (see
             // [sealedAuthModule]); drop a plaintext copy an older build left.
             .remove(KEY_ACCESS_TOKEN)
@@ -1294,21 +1300,36 @@ object MatrixRepository {
     private suspend fun migrateSyncFilterIfNeeded(ctx: SealedLightContext) {
         val prefs = ctx.chatsPrefs()
         val userId = prefs.getString(KEY_USER_ID, null) ?: return
-        val prefsKey = "sync_filter_mappings_v_$userId"
-        if (prefs.getInt(prefsKey, 0) >= SYNC_FILTER_MAPPINGS_VERSION) return
+        val prefsKey = syncFilterVersionKey(userId)
+        // v9 also clears syncBatchToken (a full initial sync, like v4): a
+        // verification swap that ran incremental (see [swapOnceToFullSync])
+        // left rooms with no name/heroes/encryption state, and only a full
+        // sync re-delivers it. The same reset runs whenever a swap didn't
+        // confirm its initial sync ([KEY_FULL_RESYNC_PENDING]).
+        val resyncPending = prefs.getBoolean(KEY_FULL_RESYNC_PENDING, false)
+        if (prefs.getInt(prefsKey, 0) >= SYNC_FILTER_MAPPINGS_VERSION && !resyncPending) return
         runCatching {
             val db = trixnityDbBuilderViaConfigure(ctx).build()
             try {
-                db.openHelper.writableDatabase.execSQL("UPDATE Account SET filter = NULL")
+                db.openHelper.writableDatabase.execSQL("UPDATE Account SET filter = NULL, syncBatchToken = NULL")
             } finally {
                 db.close()
             }
-            android.util.Log.d(TAG, "sync-filter migration: cleared cached filter for $userId (v$SYNC_FILTER_MAPPINGS_VERSION)")
-            prefs.edit().putInt(prefsKey, SYNC_FILTER_MAPPINGS_VERSION).apply()
+            android.util.Log.i(
+                TAG,
+                "sync-filter migration: cleared cached filter + batch token for $userId " +
+                    "(v$SYNC_FILTER_MAPPINGS_VERSION${if (resyncPending) ", missed initial sync" else ""}) — full initial sync next",
+            )
+            prefs.edit()
+                .putInt(prefsKey, SYNC_FILTER_MAPPINGS_VERSION)
+                .remove(KEY_FULL_RESYNC_PENDING)
+                .apply()
         }.onFailure { e ->
             android.util.Log.w(TAG, "sync-filter migration failed: ${e.message}")
         }
     }
+
+    private fun syncFilterVersionKey(userId: String) = "sync_filter_mappings_v_$userId"
 
     /**
      * Ends the verification-phase slim sync (see [pendingVerificationPhase]):
@@ -1358,36 +1379,71 @@ object MatrixRepository {
         // network) degrades to uploading with an empty eventTypesHash, which
         // simply forces a re-upload on the next client start.
         withTimeoutOrNull(SYNC_SWAP_INIT_WAIT_MS) { c.started.first { it } }
+        // Until the restarted loop confirms a real initial sync, the next
+        // client start repairs a missed one (see [migrateSyncFilterIfNeeded]).
+        lightContext?.chatsPrefs()?.edit()?.putBoolean(KEY_FULL_RESYNC_PENDING, true)?.apply()
         // Stop the slim loop BEFORE nulling the batch token: the old loop's
         // in-flight round writes its token on completion, and a token landing
         // after our null turns the restarted loop into incremental rounds —
         // the state-bearing initial sync never runs.
         runCatching { c.stopSync() }
-        inProcessSyncRunning = false
-        val accountStore = c.di.get<AccountStore>()
-        val mappings = c.di.get<EventContentSerializerMappings>()
-        val storedHash = accountStore.getAccount()?.filter?.eventTypesHash
-        val syncFilterId = c.api.user.setFilter(c.userId, fullSyncFilters.applyDefaultFilter(mappings, config)).getOrThrow()
-        val syncOnceFilterId = c.api.user.setFilter(c.userId, fullSyncOnceFilters.applyDefaultFilter(mappings, config)).getOrThrow()
-        c.di.get<StoreTransactionManager>().writeTransaction {
-            accountStore.updateAccount {
-                // syncBatchToken = null is essential: the slim verification
-                // phase ADVANCED the batch token past all room state/timeline
-                // (limit 1, state notTypes="*"), and an incremental restart
-                // never re-delivers what the token passed — rooms render
-                // nameless ("Chat…") and history stays "Encrypted" forever.
-                // Nulling the token makes the restarted loop
-                // do a true full initial sync under the full filter — same
-                // reasoning as sync-filter migration v4.
-                it?.copy(
-                    filter = Account.Filter(syncFilterId, syncOnceFilterId, storedHash ?: ""),
-                    syncBatchToken = null,
-                )
+        // Hold the loop guard through the filter uploads + token write: a
+        // screen resume in this window (verification Done navigates back to
+        // the account/chat screens) calls startSync → startSyncLoop, and with
+        // the guard down it restarted the loop on the OLD token — that round's
+        // next_batch landed after our null, so the "initial" sync ran
+        // incremental and rooms stayed nameless/"Encrypted" (LP3 2026-12-07:
+        // 113/114 rooms with no name, heroes or encryption flag).
+        inProcessSyncRunning = true
+        try {
+            val accountStore = c.di.get<AccountStore>()
+            val mappings = c.di.get<EventContentSerializerMappings>()
+            val storedHash = accountStore.getAccount()?.filter?.eventTypesHash
+            val syncFilterId = c.api.user.setFilter(c.userId, fullSyncFilters.applyDefaultFilter(mappings, config)).getOrThrow()
+            val syncOnceFilterId = c.api.user.setFilter(c.userId, fullSyncOnceFilters.applyDefaultFilter(mappings, config)).getOrThrow()
+            c.di.get<StoreTransactionManager>().writeTransaction {
+                accountStore.updateAccount {
+                    // syncBatchToken = null is essential: the slim verification
+                    // phase ADVANCED the batch token past all room state/timeline
+                    // (limit 1, state notTypes="*"), and an incremental restart
+                    // never re-delivers what the token passed — rooms render
+                    // nameless ("Chat…") and history stays "Encrypted" forever.
+                    // Nulling the token makes the restarted loop
+                    // do a true full initial sync under the full filter — same
+                    // reasoning as sync-filter migration v4.
+                    it?.copy(
+                        filter = Account.Filter(syncFilterId, syncOnceFilterId, storedHash ?: ""),
+                        syncBatchToken = null,
+                    )
+                }
             }
+        } finally {
+            inProcessSyncRunning = false
         }
         // Restart the loop on the new full filter (same shape as the
         // network-recovery reset) — only within the open-tool window.
-        if (syncWanted) startSyncLoop()
+        if (syncWanted) {
+            startSyncLoop()
+            confirmInitialSync(c)
+        }
+    }
+
+    /** Watches the restarted loop for the post-swap initial sync. Seen → the
+     *  pending-resync flag clears. Not seen → the flag stays, and the next
+     *  client start nulls the batch token before the client is built, where
+     *  nothing can race it ([migrateSyncFilterIfNeeded]). */
+    private fun confirmInitialSync(c: MatrixClient) {
+        scope.launch {
+            val initial = withTimeoutOrNull(SYNC_SWAP_INITIAL_CONFIRM_MS) {
+                c.syncState.first { it == SyncState.INITIAL_SYNC }
+            }
+            if (initial != null) {
+                android.util.Log.i(TAG, "sync: full initial sync running after the swap")
+                lightContext?.chatsPrefs()?.edit()?.remove(KEY_FULL_RESYNC_PENDING)?.apply()
+            } else {
+                android.util.Log.w(TAG, "sync: no initial sync after the swap — a full re-sync runs on the next start")
+            }
+        }
     }
 
     /**
@@ -11481,7 +11537,7 @@ object MatrixRepository {
      *  account (see [migrateSyncFilterIfNeeded]) — e.g. when a new room
      *  account-data type joins the filter's whitelist and existing clients'
      *  cached filters would strip it. */
-    private const val SYNC_FILTER_MAPPINGS_VERSION = 8
+    private const val SYNC_FILTER_MAPPINGS_VERSION = 9
     private const val ROOMS_BUDGET_MS = 15_000L
     private const val ROOM_BUDGET_MS = 3_000L
     private const val MESSAGES_BUDGET_MS = 15_000L
@@ -11650,6 +11706,9 @@ object MatrixRepository {
     /** Verification-first sync: how long [swapToFullSync] waits for the client
      *  init coroutine to finish its one-time filter upload (`started` flag). */
     private const val SYNC_SWAP_INIT_WAIT_MS = 30_000L
+    /** How long [confirmInitialSync] waits for the restarted loop to enter
+     *  INITIAL_SYNC before leaving the next-start re-sync armed. */
+    private const val SYNC_SWAP_INITIAL_CONFIRM_MS = 60_000L
 
     /** Grace window after their SAS start in which an m.unexpected_message
      *  cancel is read as a fan-out collision (two devices answered at once),
