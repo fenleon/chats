@@ -100,8 +100,8 @@ import de.connect2x.trixnity.core.serialization.events.roomAccountDataOf
 import de.connect2x.trixnity.client.CryptoDriverModule
 import de.connect2x.trixnity.core.EventHandler
 import de.connect2x.trixnity.client.MatrixClient
-import de.connect2x.trixnity.clientserverapi.client.ClassicMatrixClientAuthProviderData
 import de.connect2x.trixnity.clientserverapi.client.MatrixClientAuthProviderData
+import de.connect2x.trixnity.client.MatrixClientAuthProviderDataSerializerMappings
 import de.connect2x.trixnity.client.MatrixClientConfiguration
 import de.connect2x.trixnity.client.MatrixClientConfiguration.DeleteRooms
 import de.connect2x.trixnity.client.MediaStoreModule
@@ -131,6 +131,7 @@ import de.connect2x.trixnity.client.room.message.text
 import de.connect2x.trixnity.client.serverDiscovery
 import de.connect2x.trixnity.client.store.Account
 import de.connect2x.trixnity.client.store.AccountStore
+import de.connect2x.trixnity.client.store.AuthenticationStore
 import de.connect2x.trixnity.client.store.GlobalAccountDataStore
 import de.connect2x.trixnity.client.store.KeyStore
 import de.connect2x.trixnity.client.store.OlmCryptoStore
@@ -728,10 +729,12 @@ object MatrixRepository {
         // otherwise the settled Account state (Synced / Manual Sync Now) is
         // unreachable forever. A real fresh login removes the flag before its
         // restore starts (see [KEY_RESTORE_COMPLETED] writers), so the gate
-        // still closes during that window.
+        // still closes during that window. "A stored session" = KEY_USER_ID,
+        // written by every login alongside the session (it used to be the
+        // prefs token copy, which sealing removed — see [sealStoredCredentials]).
         _restoreProgress.value = RestoreProgress(
             completed = slc.chatsPrefs()
-                .getBoolean(KEY_RESTORE_COMPLETED, slc.chatsPrefs().contains(KEY_ACCESS_TOKEN)),
+                .getBoolean(KEY_RESTORE_COMPLETED, slc.chatsPrefs().contains(KEY_USER_ID)),
         )
         // Delivery-health seeds (Account screen line).
         lastSyncOkAtMs = slc.chatsPrefs()
@@ -959,9 +962,6 @@ object MatrixRepository {
         loginMode: String,
         removeKeys: List<String> = emptyList(),
     ): MatrixClient {
-        // The raw ktor client (used for Beeper's provision API, see
-        // [bridgeContacts]) does not attach the bearer — persist it here.
-        val accessToken = (authProviderData as? ClassicMatrixClientAuthProviderData)?.accessToken
         pendingVerificationPhase = true
         verificationSyncSwapped.set(false)
         val loginResult = MatrixClient.create(
@@ -975,7 +975,9 @@ object MatrixRepository {
             .edit()
             .putString(KEY_HOMESERVER, baseUrl)
             .putString(KEY_USER_ID, loginResult.userId.full)
-            .putString(KEY_ACCESS_TOKEN, accessToken)
+            // The token lives only in Trixnity's store, sealed (see
+            // [sealedAuthModule]); drop a plaintext copy an older build left.
+            .remove(KEY_ACCESS_TOKEN)
             .putString(KEY_LOGIN_MODE, loginMode)
             .also { editor -> removeKeys.forEach { key -> editor.remove(key) } }
             .apply()
@@ -2191,6 +2193,9 @@ object MatrixRepository {
             return if (restored != null) {
                 client = restored
                 observeClient(restored)
+                // A session saved by a pre-sealing build: seal its token and
+                // drop the plaintext prefs copy (one-time, idempotent).
+                scope.launch { sealStoredCredentials(ctx, restored) }
                 // Restore path (process restart / update install) mirrors
                 // finishLogin's E2EE wiring: login-only wiring left updated
                 // installs with no verification and no key-backup crawl.
@@ -8946,37 +8951,68 @@ object MatrixRepository {
         }.toMap()
     }
 
-    /** The session access token, persisted at login ([KEY_ACCESS_TOKEN]).
-     *  Trixnity's raw ktor client only attaches the bearer on its typed
-     *  request path — raw GETs (here, and [setRoomArchived]'s PUT) ride bare,
-     *  and Beeper's provision API 404s without it (curl-verified:
-     *  no-auth → 404 M_UNRECOGNIZED, with bearer → 200). Sessions restored
-     *  from before this key existed read it once from Trixnity's own
-     *  `Authentication` table (Room, `value` JSON) and cache it in prefs. */
-    private fun accessToken(ctx: SealedLightContext): String? {
-        val prefs = ctx.chatsPrefs()
-        prefs.getString(KEY_ACCESS_TOKEN, null)?.let { return it }
-        val token = runCatching {
-            val db = android.database.sqlite.SQLiteDatabase.openDatabase(
-                dbFile(ctx).absolutePath, null,
-                android.database.sqlite.SQLiteDatabase.OPEN_READONLY,
-            )
-            try {
-                db.rawQuery("SELECT value FROM Authentication LIMIT 1", null).use { cur ->
-                    if (!cur.moveToFirst()) return null
-                    val raw = cur.getString(0) ?: return null
-                    val providerData = bridgeJson.parseToJsonElement(raw)
-                        .jsonObject["providerData"]?.jsonPrimitive?.contentOrNull ?: return null
-                    bridgeJson.parseToJsonElement(providerData)
-                        .jsonObject["accessToken"]?.jsonPrimitive?.contentOrNull
-                }
-            } finally {
-                db.close()
-            }
-        }.getOrNull()
-        if (token != null) prefs.edit().putString(KEY_ACCESS_TOKEN, token).apply()
-        return token
+    /** Seals (with an Android Keystore key) the bearer and refresh tokens Trixnity
+     *  keeps in its `Authentication` row ([SealedClassicAuthSerializer]), so a
+     *  copy of the Room store taken off the phone doesn't carry a live
+     *  session. Replaces Trixnity's default auth-data mappings; the same
+     *  "classic" id still reads rows written before sealing. Same cipher, key
+     *  alias and format as the dev line (they share the store). */
+    private val tokenCipher: TokenCipher by lazy { KeystoreTokenCipher() }
+
+    private fun sealedAuthModule() = module {
+        single<MatrixClientAuthProviderDataSerializerMappings> { sealedAuthProviderDataMappings(tokenCipher) }
     }
+
+    /** One-time move for sessions saved before sealing: re-writes a plaintext
+     *  `Authentication` row through [SealedClassicAuthSerializer] and removes
+     *  the plaintext [KEY_ACCESS_TOKEN] copy older builds kept in prefs. If
+     *  sealing fails (Keystore), the row stays as it was and the session keeps
+     *  working — the next restore retries. */
+    private suspend fun sealStoredCredentials(ctx: SealedLightContext, c: MatrixClient) {
+        ctx.chatsPrefs().edit().remove(KEY_ACCESS_TOKEN).apply()
+        runCatching {
+            val store = c.di.get<AuthenticationStore>(AuthenticationStore::class)
+            val auth = store.getAuthentication() ?: return
+            if (auth.providerId != CLASSIC_AUTH_PROVIDER_ID ||
+                !SealedClassicAuthSerializer.isPlaintext(auth.providerData)
+            ) return
+            val serializer = SealedClassicAuthSerializer(tokenCipher)
+            val sealed = authProviderDataJson.encodeToString(
+                serializer,
+                authProviderDataJson.decodeFromString(serializer, auth.providerData),
+            )
+            c.di.get<StoreTransactionManager>(StoreTransactionManager::class).writeTransaction {
+                // Only if unchanged meanwhile (a token refresh writes sealed itself).
+                store.updateAuthentication { current ->
+                    if (current?.providerData == auth.providerData) current.copy(providerData = sealed) else current
+                }
+            }
+            android.util.Log.i(TAG, "stored session token sealed")
+        }.onFailure { android.util.Log.w(TAG, "couldn't seal the stored session token: ${it.message}") }
+    }
+
+    /** Last token read by [accessToken], keyed by the providerData it came from. */
+    @Volatile
+    private var accessTokenCache: Pair<String, String>? = null
+
+    /** The session access token, for raw requests: Trixnity's raw ktor
+     *  client only attaches the bearer on its typed request path — raw GETs
+     *  (here, and [setRoomArchived]'s PUT) ride bare, and Beeper's provision
+     *  API 404s without it (curl-verified: no-auth → 404 M_UNRECOGNIZED, with
+     *  bearer → 200). Read from the live client's `Authentication` store
+     *  (sealed, or plaintext from a pre-sealing build) and decrypted in
+     *  memory only; re-decrypted when the stored data changes (a refresh). */
+    private suspend fun accessToken(c: MatrixClient): String? = runCatching {
+        val auth = c.di.get<AuthenticationStore>(AuthenticationStore::class).getAuthentication()
+            ?.takeIf { it.providerId == CLASSIC_AUTH_PROVIDER_ID }
+            ?: return null
+        accessTokenCache?.let { (data, token) -> if (data == auth.providerData) return token }
+        authProviderDataJson
+            .decodeFromString(SealedClassicAuthSerializer(tokenCipher), auth.providerData)
+            .accessToken
+            .also { accessTokenCache = auth.providerData to it }
+    }.onFailure { android.util.Log.w(TAG, "couldn't read the session token: ${it.message}") }
+        .getOrNull()
 
     /** Runs [block] once per [key]: concurrent callers share one in-flight
      *  job ([Deferred.await]) instead of each firing their own request —
@@ -9026,7 +9062,7 @@ object MatrixRepository {
         }
         if (now - (bridgeContactsFailedAtMs[bridgeId] ?: 0L) < BRIDGE_CONTACTS_RETRY_MS) return null
         val url = "$BEEPER_HOMESERVER/_matrix/client/unstable/com.beeper.bridge/$bridgeId/_matrix/provision/v3/contacts"
-        val token = lightContext?.let { accessToken(it) }
+        val token = accessToken(c)
         val outcome = bridgeHttpPermits.withPermit {
             withTimeoutOrNull(BRIDGE_CONTACTS_BUDGET_MS) {
                 try {
@@ -9143,7 +9179,7 @@ object MatrixRepository {
         }
         val url = "$BEEPER_HOMESERVER/_matrix/client/unstable/com.beeper.bridge/$bridgeId/" +
             "_matrix/provision/v3/resolve_identifier/${id.encodeURLPathPart()}"
-        val token = lightContext?.let { accessToken(it) }
+        val token = accessToken(c)
         val outcome = bridgeHttpPermits.withPermit {
             withTimeoutOrNull(BRIDGE_CONTACTS_BUDGET_MS) {
                 try {
@@ -9286,6 +9322,17 @@ object MatrixRepository {
             android.util.Log.d(TAG, "HTTP-TRAFFIC: interceptor armed (first request through)")
         }
         val request = chain.request()
+        // Login/refresh/registration bodies carry the password or login token
+        // going out and the access/refresh tokens coming back: log the call,
+        // never the bodies (logcat is readable over adb).
+        if (carriesCredentials(request.url.encodedPath)) {
+            val response = chain.proceed(request)
+            android.util.Log.d(
+                TAG,
+                "HTTP-TRAFFIC ${request.method} ${request.url} -> ${response.code} ${response.message} body=<redacted>",
+            )
+            return@Interceptor response
+        }
         val rebuilt = if (request.body != null) {
             val originalBody = request.body!!
             val buffer = okio.Buffer()
@@ -9328,6 +9375,13 @@ object MatrixRepository {
     }
 
     private val httpTrafficSeen = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** Client-server API paths whose request or response bodies hold
+     *  credentials (password, login token, access/refresh token). */
+    private fun carriesCredentials(path: String): Boolean =
+        CREDENTIAL_PATH_SUFFIXES.any { path.endsWith(it) }
+
+    private val CREDENTIAL_PATH_SUFFIXES = listOf("/login", "/refresh", "/register", "/account/password")
 
     // Beeper's homeserver omits the `failures` member from /keys/claim
     // responses, which Trixnity's E2EE key claiming chokes on (ClaimKeys.Response
@@ -9444,7 +9498,7 @@ object MatrixRepository {
         activeClientConfig = this
         this.name = name
         httpClientEngine = this@MatrixRepository.httpClientEngine
-        modulesFactories = createTrixnityDefaultModuleFactories() + ::plaintextVerificationModule + ::archiveMappingsModule + ::permissiveKeyRequestModule
+        modulesFactories = createTrixnityDefaultModuleFactories() + ::plaintextVerificationModule + ::archiveMappingsModule + ::permissiveKeyRequestModule + ::sealedAuthModule
         // Verification-first sync: a login that will verify (see
         // [pendingVerificationPhase]) builds with the slim filters on BOTH the
         // long-poll and the background/initial filter — measured 6902-event /

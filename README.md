@@ -69,6 +69,22 @@ The build consumes `../light-sdk` as a composite build; the SDK's chat service m
 
 Both are released together when an update affects them, under one shared, increasing version code. Which build you have is easiest to tell by behavior (notifications on = `dev`).
 
+## Credential storage
+
+The Matrix access token gives full, non-expiring access to the account (read, send, add devices), so it isn't kept in plaintext:
+
+- **Sealed in Trixnity's store.** The session's access and refresh tokens are encrypted with AES-256-GCM using a key created in the Android Keystore (the approach of the SDK's `authenticator` example) before Trixnity writes them to its `Authentication` row (`SealedAuthProviderData.kt`, `KeystoreTokenCipher.kt`). Raw requests that need the bearer (Beeper's bridge provisioning API) decrypt it in memory. `dev` uses the same key and format, so switching lines keeps the session.
+- **No second copy.** Earlier builds also kept the token in `chats_account.properties`. That copy is no longer written, and it's removed on the first restore after updating, when a plaintext `Authentication` row is also re-written sealed.
+- **Login traffic isn't logged.** With verbose logging on, `/login`, `/refresh`, `/register` and `/account/password` bodies are left out of the `HTTP-TRAFFIC` logcat lines.
+
+What this doesn't cover:
+
+- **The rest of the Room store is still plaintext**: message history, the Olm/Megolm session keys and the cached cross-signing / key-backup secrets. Trixnity fixes the Olm pickle key at `null`, its secrets repository is internal, and SQLCipher isn't on Light's dependency allowlist. A copy of the store taken off the phone is still sensitive. It just no longer carries a usable session.
+- **Code running as the app** can use the Keystore key. That includes an update signed with the same key: while APKs are signed with the public `lightsdk-dev` key, anyone who can install on the phone can push an update under the same package and read the token. A Light-signed Tool Library build fixes that.
+- **Debuggable builds** give `run-as` a shell as the app. It can't read the token from disk anymore, but it can run code as the app. Turn USB debugging off when not developing.
+- **Downgrading** to a build from before sealing can't read the sealed session (neither can a store copied without its Keystore key). Clear the app's storage, then log in again.
+- **If the token leaks**, log the "Chats (Light Phone)" session out from another client (or Beeper's device list) to revoke it.
+
 ## Limitations
 
 - Bridged networks (WhatsApp, Instagram, ...) arrive through Beeper, an unofficial path, not an official Meta client.
