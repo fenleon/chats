@@ -2205,7 +2205,14 @@ object MatrixRepository {
                 if (_roomList.value.isEmpty()) preloadRoomListFromDisk()
                 restored
             } else {
-                ctx.chatsPrefs().edit().clear().apply()
+                // No session: drop the stale session prefs, but keep a Beeper
+                // code request in flight. Every screen resume lands here while
+                // logged out, so clearing it lost the request id between
+                // "send code" and entering the code ("no pending code
+                // request"). [beeperLogin] removes it once used or expired.
+                val prefs = ctx.chatsPrefs()
+                val pendingBeeperRequest = prefs.getString(KEY_BEEPER_REQUEST_ID, null)
+                prefs.edit().clear().putString(KEY_BEEPER_REQUEST_ID, pendingBeeperRequest).apply()
                 null
             }
         }
