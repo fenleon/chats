@@ -11673,8 +11673,10 @@ object MatrixRepository {
     /** Bump to force a fresh /sync filter upload + full initial sync once per
      *  account (see [migrateSyncFilterIfNeeded]) — e.g. when a new room
      *  account-data type joins the filter's whitelist and existing clients'
-     *  cached filters would strip it. */
-    private const val SYNC_FILTER_MAPPINGS_VERSION = 9
+     *  cached filters would strip it. v10: the long-poll filter now keeps
+     *  m.typing for the ThreadScreen indicator, so pre-typing installs must
+     *  re-upload (their cached filter still drops it). */
+    private const val SYNC_FILTER_MAPPINGS_VERSION = 10
     private const val ROOMS_BUDGET_MS = 15_000L
     private const val ROOM_BUDGET_MS = 3_000L
     private const val MESSAGES_BUDGET_MS = 15_000L
