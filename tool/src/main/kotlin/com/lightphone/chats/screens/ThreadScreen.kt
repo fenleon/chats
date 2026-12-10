@@ -1955,7 +1955,7 @@ private fun TypingIndicatorBar(text: String) {
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 2f.gridUnitsAsDp(), vertical = 4.dp),
+            .padding(horizontal = 2f.gridUnitsAsDp(), vertical = 0.5f.gridUnitsAsDp()),
     )
 }
 
