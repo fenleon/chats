@@ -265,7 +265,7 @@ class ComposerScreen(
                     submitLabel = "Send",
                     submitIcon = LightIcons.SEND,
                     singleLine = false,
-                    initialCaps = true,
+                    autoCapitalize = true,
                 )
                 // Half-panel COPY/PASTE over the keyboard zone; the composer
                 // text above it stays interactive (cursor moves are taps on the
