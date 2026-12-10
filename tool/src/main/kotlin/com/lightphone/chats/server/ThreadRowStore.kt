@@ -234,6 +234,26 @@ object ThreadRowStore {
         }
     }
 
+    /** Rooms holding at least one decrypt placeholder — the key-restore
+     *  crawl's work list. Walking every joined room (~1108 on a long-lived
+     *  account, ~5 s/room) never finished inside one open session, so the
+     *  crawl restarted from room 1 on every launch. */
+    suspend fun roomsWithPendingRows(c: MatrixClient): Set<String> {
+        val db = database(c) ?: return emptySet()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                db.openHelper.writableDatabase.query(
+                    "SELECT DISTINCT roomId FROM ThreadRow WHERE encrypted=1",
+                    arrayOf<String>(),
+                ).use { cur ->
+                    val out = HashSet<String>()
+                    while (cur.moveToNext()) out.add(cur.getString(0))
+                    out
+                }
+            }.getOrDefault(emptySet<String>())
+        }
+    }
+
     /** Total placeholder rows — the wrap bound for the recheck's rotating
      *  scan start ([pendingRows]). */
     suspend fun pendingCount(c: MatrixClient): Int {

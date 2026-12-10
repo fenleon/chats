@@ -237,14 +237,35 @@ object MatrixRepository {
     private class ChatsPrefs(private val file: java.io.File) {
         private val props = java.util.Properties()
 
+        /** Keys changed by THIS instance (null = removed). [save] writes only
+         *  these: it re-reads the file first, so a long-lived instance (the
+         *  restore crawl lives ~an hour) cannot clobber keys another instance
+         *  wrote meanwhile — projection flags, `last_read_*` receipts (LP3
+         *  2026-11-17). */
+        private val dirty = HashMap<String, String?>()
+        private var wiped = false
+
         init {
             runCatching { file.inputStream().use { props.load(it) } }
         }
 
         private fun save() {
-            runCatching {
-                file.parentFile?.mkdirs()
-                file.outputStream().use { props.store(it, null) }
+            synchronized(LOCK) {
+                runCatching {
+                    val merged = java.util.Properties()
+                    if (!wiped && file.exists()) {
+                        runCatching { file.inputStream().use { merged.load(it) } }
+                    }
+                    wiped = false
+                    dirty.forEach { (key, value) ->
+                        if (value == null) merged.remove(key) else merged.setProperty(key, value)
+                    }
+                    file.parentFile?.mkdirs()
+                    file.outputStream().use { merged.store(it, null) }
+                    props.clear()
+                    props.putAll(merged)
+                    dirty.clear()
+                }
             }
         }
 
@@ -263,14 +284,21 @@ object MatrixRepository {
             fun putBoolean(key: String, value: Boolean) = apply { set(key, value.toString()) }
             fun putInt(key: String, value: Int) = apply { set(key, value.toString()) }
             fun putLong(key: String, value: Long) = apply { set(key, value.toString()) }
-            fun remove(key: String) = apply { props.remove(key); save() }
-            fun clear() = apply { props.clear(); save() }
+            fun remove(key: String) = apply { props.remove(key); dirty[key] = null; save() }
+            fun clear() = apply { props.clear(); dirty.clear(); wiped = true; save() }
             fun apply() = save()
             fun commit(): Boolean = runCatching { save(); true }.getOrDefault(false)
             private fun set(key: String, value: String?) {
                 if (value == null) props.remove(key) else props.setProperty(key, value)
+                dirty[key] = value
                 save()
             }
+        }
+
+        private companion object {
+            /** Serializes read-modify-write across instances (sync ingest and
+             *  the restore crawl both write). */
+            val LOCK = Any()
         }
     }
     private const val KEY_HOMESERVER = "homeserver"
@@ -1998,16 +2026,27 @@ object MatrixRepository {
             }
             return
         }
-        android.util.Log.d(TAG, "restore: scanning ${rooms.size} rooms")
-        _restoreProgress.value = RestoreProgress(scanning = true, roomsTotal = rooms.size)
+        // Work list, not a full sweep: only rooms holding a decrypt
+        // placeholder can be healed, and the 30 s recheck loop is the primary
+        // healer — this crawl is the preemptive pass. The old full walk never
+        // finished inside one open session, so `restore_last_run_ms` was never
+        // written and the crawl restarted from room 1 on every launch. LP3
+        // 2026-11-17: 600/1108 rooms in 31 min, 467 "with encrypted content"
+        // but only 17 actually holding placeholders — the other ~450 are
+        // pre-verification history the bridge never re-shares (restore finds 0
+        // sessions for them × every launch).
+        val pendingRooms = ThreadRowStore.roomsWithPendingRows(c)
+        val work = rooms.filter { (roomId, _) -> roomId.full in pendingRooms }
+        android.util.Log.d(TAG, "restore: scanning ${work.size}/${rooms.size} rooms with encrypted rows")
+        _restoreProgress.value = RestoreProgress(scanning = true, roomsTotal = work.size)
         var roomsTouched = 0
         var scanned = 0
         try {
-            for ((roomId, _) in rooms) {
+            for ((roomId, _) in work) {
                 scanned++
-                _restoreProgress.value = RestoreProgress(scanning = true, scanned = scanned, roomsTotal = rooms.size)
+                _restoreProgress.value = RestoreProgress(scanning = true, scanned = scanned, roomsTotal = work.size)
                 if (scanned % 200 == 0) {
-                    android.util.Log.d(TAG, "restore: $scanned/${rooms.size} rooms scanned, $roomsTouched with encrypted content")
+                    android.util.Log.d(TAG, "restore: $scanned/${work.size} rooms scanned, $roomsTouched with encrypted content")
                 }
                 // The futile-restore cooldown no longer skips the room here:
                 // parked rooms are exactly the ones with stuck
@@ -2965,7 +3004,7 @@ object MatrixRepository {
             c, roomId,
             oldestFirst.filter {
                 it.encrypted == 1 &&
-                    System.currentTimeMillis() - it.timestampMs > DECRYPT_PENDING_PLACEHOLDER_AFTER_MS
+                    System.currentTimeMillis() - it.timestampMs > DECRYPT_ROW_PLACEHOLDER_AFTER_MS
             },
         )
         return MessagesPage(
@@ -11288,7 +11327,7 @@ object MatrixRepository {
                 ThreadRowLogic.ENCRYPTED_PLACEHOLDER_BODY
             else ->
                 if (System.currentTimeMillis() - te.event.originTimestamp >
-                    DECRYPT_PENDING_PLACEHOLDER_AFTER_MS &&
+                    DECRYPT_ROW_PLACEHOLDER_AFTER_MS &&
                     te.event.content is EncryptedMessageEventContent
                 ) ThreadRowLogic.ENCRYPTED_PLACEHOLDER_BODY else null
         }
@@ -11455,6 +11494,14 @@ object MatrixRepository {
      *  Younger events keep the skip — live traffic never flashes the
      *  placeholder. */
     private const val DECRYPT_PENDING_PLACEHOLDER_AFTER_MS = 60_000L
+    /** When a still-pending decrypt gets a placeholder ROW (separate from the
+     *  receipt-snap threshold above, which must stay long: snapping the read
+     *  marker over a message the user never saw is worse than an unread
+     *  badge). Kept short so a room never reads "no new messages" while a
+     *  notification said otherwise (LP3 2026-11-17, room Michael: the head had
+     *  no row for 30 s until the recheck decrypted it). The row heals in
+     *  place — a live key share lands well inside 2 s and never flashes it. */
+    private const val DECRYPT_ROW_PLACEHOLDER_AFTER_MS = 2_000L
     /** How long after an on-demand heal trigger ([maybeHealPlaceholdersOnDemand])
      *  the recheck loop skips the room — an open room heals itself at serve. */
     private const val ON_DEMAND_HEAL_RECHECK_SKIP_MS = 10 * 60_000L
