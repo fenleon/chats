@@ -47,6 +47,7 @@ class FeaturesScreen(sealedActivity: SealedLightActivity) :
         val showReadStatus by ChatSettings.showReadStatus.collectAsState()
         val showTimestamps by ChatSettings.showTimestamps.collectAsState()
         val showMarkdown by ChatSettings.showMarkdown.collectAsState()
+        val showTypingIndicator by ChatSettings.showTypingIndicator.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
 
         LaunchedEffect(Unit) { ChatSettings.load(lightContext) }
@@ -92,6 +93,11 @@ class FeaturesScreen(sealedActivity: SealedLightActivity) :
                                     checked = showMarkdown,
                                     title = "Basic Markdown",
                                     onToggle = { toggle(ChatSettings.showMarkdown, showMarkdown) },
+                                )
+                                ToggleRow(
+                                    checked = showTypingIndicator,
+                                    title = "Typing Indicator",
+                                    onToggle = { toggle(ChatSettings.showTypingIndicator, showTypingIndicator) },
                                 )
                             }
                         }

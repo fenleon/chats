@@ -31,12 +31,16 @@ object ChatSettings {
     /** Render formatted (markdown) message bodies as bold/italic/bullets. */
     val showMarkdown = MutableStateFlow(true)
 
+    /** Typing indicator line under the thread's top bar. */
+    val showTypingIndicator = MutableStateFlow(true)
+
     private val KEYS: Map<MutableStateFlow<Boolean>, Preferences.Key<Boolean>> = mapOf(
         showReadStatus to booleanPreferencesKey("chats.show_read_status"),
         downloadOverMobile to booleanPreferencesKey("chats.download_over_mobile"),
         showReactions to booleanPreferencesKey("chats.show_reactions"),
         showTimestamps to booleanPreferencesKey("chats.show_timestamps"),
         showMarkdown to booleanPreferencesKey("chats.show_markdown"),
+        showTypingIndicator to booleanPreferencesKey("chats.show_typing_indicator"),
     )
 
     private var loaded = false

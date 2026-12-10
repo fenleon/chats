@@ -1429,6 +1429,7 @@ class ThreadScreen(
         }
         val showReadStatus by ChatSettings.showReadStatus.collectAsState()
         val downloadOverMobile by ChatSettings.downloadOverMobile.collectAsState()
+        val showTypingIndicator by ChatSettings.showTypingIndicator.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
         // Row-state bundles collected once here instead of a 10-parameter
         // wall on [MessageRow]: the image fetch state, and the raw voice-note
@@ -1564,7 +1565,7 @@ class ThreadScreen(
                     ),
                     rightButton = null,
                 )
-                if (typingLabel != null) {
+                if (showTypingIndicator && typingLabel != null) {
                     TypingIndicatorBar(typingLabel)
                 }
                 Box(modifier = Modifier.weight(1f)) {
