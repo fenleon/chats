@@ -1,7 +1,7 @@
 [tool]
-id = "com.lightphone.chats"
+id = "com.fenleon.chats"
 label = "Messages"
-versionCode = 84
+versionCode = 85
 versionName = "0.21.0"
 # ACCESS_NETWORK_STATE: the repository paces sync/media work off the live
 # connection state (LightConnectivity).
