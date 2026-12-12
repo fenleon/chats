@@ -1,6 +1,7 @@
 package com.fenleon.chats.screens
 
 import com.fenleon.chats.ChatsMethods
+import android.Manifest
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,12 +22,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.flow.first
 import com.fenleon.chats.ChatClient
 import com.fenleon.chats.ChatSettings
+import com.fenleon.chats.MessageAlertStore
+import com.fenleon.chats.MessageCheckSetting
+import com.fenleon.chats.MessageCheckInterval
+import com.fenleon.chats.scheduleMessageCheck
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SealedLightContext
+import com.thelightphone.sdk.rememberPermissionRequestLauncher
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightBottomBar
@@ -77,6 +84,15 @@ class SettingsViewModel : LightViewModel<Unit>() {
         }
     }
 
+    /** "Check for messages every" (the background alert check). Process-wide:
+     *  a screen rebuild must not repaint a stale value. */
+    val checkInterval = MessageCheckSetting.interval
+
+    fun loadCheckInterval(lightContext: SealedLightContext) = MessageCheckSetting.load(lightContext)
+
+    fun setCheckInterval(lightContext: SealedLightContext, value: MessageCheckInterval) =
+        MessageCheckSetting.set(lightContext, value)
+
     /** Persists a tool toggle (the screen supplies its DataStore). */
     fun setSetting(lightContext: SealedLightContext, flow: MutableStateFlow<Boolean>, value: Boolean) {
         viewModelScope.launch {
@@ -99,9 +115,18 @@ class SettingsScreen(sealedActivity: SealedLightActivity) :
         val connection by viewModel.connection.collectAsState()
         val downloadOverMobile by ChatSettings.downloadOverMobile.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
+        val checkInterval by viewModel.checkInterval.collectAsState()
+        // Off → on asks once for the notification grant (declared in
+        // lighttool.toml; Android drops the post without it). Asked AFTER the
+        // choice is applied — an activity start in the picker's tap path ate
+        // the first press.
+        val notificationPermission = rememberPermissionRequestLauncher(Manifest.permission.POST_NOTIFICATIONS)
 
         // Load the persisted toggle once (idempotent) before rendering it.
-        LaunchedEffect(Unit) { ChatSettings.load(lightContext) }
+        LaunchedEffect(Unit) {
+            ChatSettings.load(lightContext)
+            viewModel.loadCheckInterval(lightContext)
+        }
 
         LightTheme(colors = themeColors) {
             Box(modifier = Modifier.fillMaxSize()) {
@@ -152,6 +177,26 @@ class SettingsScreen(sealedActivity: SealedLightActivity) :
                                     viewModel.setSetting(lightContext, ChatSettings.downloadOverMobile, !downloadOverMobile)
                                 },
                             )
+                            // Message alerts' background check: a selection
+                            // panel (Networks grammar), not a cycling row.
+                            SettingsRow(
+                                label = "Check for messages every",
+                                value = checkInterval.label,
+                                onClick = {
+                                    navigateTo(
+                                        screenFactory = { MessageCheckScreen(it, checkInterval) },
+                                    ) { choice ->
+                                        if (choice != null) {
+                                            val enabling = checkInterval == MessageCheckInterval.Off &&
+                                                choice != MessageCheckInterval.Off
+                                            viewModel.setCheckInterval(lightContext, choice)
+                                            if (enabling && !lightContext.notifications.canPostNotifications()) {
+                                                notificationPermission?.launch()
+                                            }
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
                 }
@@ -165,11 +210,59 @@ class SettingsScreen(sealedActivity: SealedLightActivity) :
     }
 }
 
+/**
+ * "Check for messages every" picker — the Networks panel's grammar: every row
+ * full color at Heading, the active one underlined, the choice pops back.
+ */
+class MessageCheckScreen(
+    sealedActivity: SealedLightActivity,
+    private val selected: MessageCheckInterval,
+) : SimpleLightScreen<MessageCheckInterval>(sealedActivity) {
+
+    @Composable
+    override fun Content() {
+        val themeColors by LightThemeController.colors.collectAsState()
+
+        LightTheme(colors = themeColors) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(LightThemeTokens.colors.background),
+            ) {
+                LightTopBar(
+                    leftButton = LightBarButton.LightIcon(
+                        icon = LightIcons.BACK,
+                        onClick = { goBack() },
+                        contentDescription = "Back to settings",
+                    ),
+                    center = LightTopBarCenter.Text("Check for messages"),
+                )
+                LightScrollView {
+                    MessageCheckInterval.entries.forEach { interval ->
+                        LightText(
+                            text = interval.label,
+                            variant = LightTextVariant.Heading,
+                            underline = interval == selected,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                // Return the choice only: starting the
+                                // permission activity here swallowed the tap
+                                // (the setting needed a second press).
+                                .lightClickable { goBack(interval) }
+                                .padding(horizontal = 2f.gridUnitsAsDp(), vertical = 1.2f.gridUnitsAsDp()),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** A plain settings row that opens something (the Account panel). Value-row
  *  anatomy (DESIGN.md §6): the label is the Copy-sized top text, the value the
  *  Heading-sized main text; flush-left (no icon gutter, unlike toggle rows). */
 @Composable
-private fun SettingsRow(
+internal fun SettingsRow(
     label: String,
     value: String?,
     onClick: () -> Unit,

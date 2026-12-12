@@ -327,9 +327,13 @@ object ChatsMethods {
             val restoreScanning: Boolean = false,
             val restoreScanned: Int = 0,
             val restoreRoomsTotal: Int = 0,
-            /** True when the crawl ran to completion; the Account screen pairs it
+            /** True when the crawl ran to completion AND the background heal
+             *  settled (nothing left to decrypt); the Account screen pairs it
              *  with [syncEnabled] to show "All messages restored". */
             val restoreCompleted: Boolean = false,
+            /** Crawl finished but the deep-repair/recheck heal is still filling
+             *  history — the Account screen shows "restoring messages…". */
+            val restoreHealing: Boolean = false,
             /** Chats P2 stat: COUNT(*) of RoomProjection rows (rooms whose
              *  ingest-time projection is materialized) vs the joined-room
              *  count — the honest restore→sync→projecting aggregate the

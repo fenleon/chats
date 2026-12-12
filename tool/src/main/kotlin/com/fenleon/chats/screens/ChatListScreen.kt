@@ -33,6 +33,8 @@ import androidx.lifecycle.viewModelScope
 import com.fenleon.chats.ChatClient
 import com.fenleon.chats.ChatSettings
 import com.fenleon.chats.ListRefreshIndicator
+import com.fenleon.chats.MessageAlertStore
+import com.fenleon.chats.scheduleMessageCheck
 import com.fenleon.chats.RoomListRefreshTracker
 import com.fenleon.chats.Snapshots
 import com.fenleon.chats.contactIdentifier
@@ -62,6 +64,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 
 /** Grow the list slice when the last visible row is within this many of the end. */
 private const val REVEAL_THRESHOLD = 4
@@ -377,6 +380,12 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
         val pendingRoom by viewModel.openRoom.collectAsState()
         val networkFilter by viewModel.networkFilter.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
+        // Re-arm the alert check on every tool start: its schedule survives
+        // restarts, but the stored interval is the source of truth (Off
+        // cancels it), and a fresh login has none yet.
+        LaunchedEffect(Unit) {
+            scheduleMessageCheck(lightContext, MessageAlertStore(lightContext.dataStore).interval.first())
+        }
         // The saved position seeds the list state directly. The ViewModel keeps the position across
         // navigation (the composition is disposed on navigate), so a fresh
         // composition picks it up with no flash.

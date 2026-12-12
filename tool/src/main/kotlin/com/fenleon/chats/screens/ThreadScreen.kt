@@ -222,7 +222,9 @@ class ThreadViewModel(
      * Oldest-first page of messages; older pages are prepended by [loadOlder].
      * A bounded snapshot seeds reopens; active pagination remains view-model-owned.
      */
-    val messages = MutableStateFlow(retainedThread?.messages.orEmpty())
+    val messages = MutableStateFlow(
+        retainedThread?.messages.orEmpty().let { if (it.hasStalePlaceholder()) emptyList() else it }
+    )
 
     /**
      * Seeds [messages] from the disk snapshot (process-restart reopen: the
@@ -234,8 +236,19 @@ class ThreadViewModel(
     fun seedThreadFromSnapshot() {
         if (messages.value.isNotEmpty()) return
         val seeded = Snapshots.seedThread(room.id)
-        if (seeded.isNotEmpty()) messages.value = seeded
+        if (seeded.isNotEmpty() && !seeded.hasStalePlaceholder()) messages.value = seeded
     }
+
+    /**
+     * A saved page can predate the store's heal. A placeholder row in it means
+     * the store has since rewritten rows this page never saw — LP3 2026-12-12:
+     * a repaired photo stayed "[Encrypted message]" (its row ~30 messages out
+     * of place) while the store held the image row. The store is the
+     * renderer, so a stale page is not painted at all; the newest-page serve
+     * (and scroll pagination) repaints it from the store.
+     */
+    private fun List<ChatsMethods.GetMessages.Message>.hasStalePlaceholder(): Boolean =
+        any { it.body == STUCK_DECRYPT_BODY }
 
     val loading = MutableStateFlow(true)
     val loadingMore = MutableStateFlow(false)

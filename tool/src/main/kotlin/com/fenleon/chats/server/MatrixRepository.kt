@@ -1,9 +1,12 @@
 package com.fenleon.chats.server
 
 import com.fenleon.chats.ChatsMethods
+import com.fenleon.chats.CHECK_JOB_KEY
 import com.fenleon.chats.ListRefreshIndicator
 import com.fenleon.chats.RoomListRefreshTracker
 import com.fenleon.chats.TypingIndicator
+import com.fenleon.chats.clearMessageAlert
+import com.thelightphone.sdk.LightWork
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.webkit.MimeTypeMap
@@ -192,6 +195,7 @@ import de.connect2x.trixnity.core.model.events.m.secretstorage.SecretKeyEventCon
 import de.connect2x.trixnity.core.model.events.ClientEvent
 import de.connect2x.trixnity.core.model.events.mergeContentOrNull
 import de.connect2x.trixnity.core.model.events.RedactedEventContent
+import de.connect2x.trixnity.core.model.events.EventContent
 import de.connect2x.trixnity.core.model.events.UnknownEventContent
 import de.connect2x.trixnity.core.subscribeEventList
 import de.connect2x.trixnity.core.unsubscribeOnCompletion
@@ -332,6 +336,12 @@ object MatrixRepository {
      *  the crawl runs at most once per 24h, so the in-memory flag alone could
      *  never show after a reboot/install/force-stop. Cleared at login. */
     private const val KEY_RESTORE_COMPLETED = "restore_completed"
+    /** True once the ThreadRow deep repair converged with no decrypt
+     *  placeholders left — the crawl alone only restores room sessions; the
+     *  background heal (deep repair + recheck) is what actually fills the
+     *  missing history. Persisted like [KEY_RESTORE_COMPLETED] so the Account
+     *  status stays truthful across restarts; cleared at login. */
+    private const val KEY_HISTORY_HEALED = "history_healed"
     /** Device id whose cross-signing verification has settled — see
      *  [e2eeState] (a fresh login mints a new device id and rechecks;
      *  logout clears all prefs). */
@@ -419,6 +429,14 @@ object MatrixRepository {
     /** Guards the one-shot megolm restore after verification. */
     @Volatile
     private var restoreAttempted = false
+
+    /** Completed when the key-restore flow settles (crawl finished, no backup,
+     *  secret never arrived, or cooldown skip). The ThreadRow deep repair waits
+     *  on it so the two fresh-login healers never crawl concurrently — their
+     *  contention starved the restore crawl (LP3 2026-12-12: 83% of its 87 min
+     *  was 30 s stalls that ended only when the repair's write batches paused).
+     *  Re-created per attach. */
+    private var restoreSettled = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     /** The room currently shown in the tool (drives the unread suppression). */
     @Volatile
@@ -608,6 +626,11 @@ object MatrixRepository {
 
     private val _restoreProgress = MutableStateFlow(RestoreProgress())
 
+    /** Set when the deep repair converged with nothing still pending — gates
+     *  the "History Restored" claim (see [KEY_HISTORY_HEALED]). */
+    @Volatile
+    private var historyHealSettled = false
+
     /** Serializes [restoreMegolmSessions] — the retry loop, the sync ladder
      *  and the post-verification relaunch can overlap. */
     private val restoreMutex = kotlinx.coroutines.sync.Mutex()
@@ -785,6 +808,8 @@ object MatrixRepository {
      */
     fun startSync() {
         syncWanted = true
+        // The user is looking at the tool: the alert's asterisk has done its job.
+        lightContext?.let(::clearMessageAlert)
         scope.launch {
             val c = client ?: ensureClient() ?: return@launch
             if (syncWanted) startSyncLoop()
@@ -877,6 +902,40 @@ object MatrixRepository {
             timedSyncOnce(c, "manual")
                 .onFailure { android.util.Log.w(TAG, "manual sync failed: ${it.message}") }
         }
+    }
+
+    // --- Background message check (MessageAlerts) ------------------
+
+    /** Whether [init] already ran in this process — the alert-check job runs
+     *  on a cold start too, and a second init would re-register the network
+     *  observer. */
+    val isInitialized: Boolean get() = lightContext != null
+
+    /** Whether a tool screen is showing (the open-only sync arm). The alert
+     *  check stands down while it is: the user is already looking at the
+     *  conversation the check would ring for. */
+    val isToolOpen: Boolean get() = syncWanted
+
+    /** One sync round for the alert-check job — never arms the long-poll. */
+    suspend fun backgroundCheckRound(): Result<Unit> {
+        val c = ensureClient() ?: return Result.failure(IllegalStateException("signed out"))
+        return timedSyncOnce(c, "background-check")
+    }
+
+    /** Rooms that may alert (unread, not muted) whose newest message is newer
+     *  than [watermark] — room id to newest-message time. */
+    suspend fun alertCandidates(watermark: Long): Map<String, Long> =
+        getRooms().asSequence()
+            .filter { it.unreadCount > 0 && !it.muted && it.lastTimestampMs > watermark }
+            .associate { it.id to it.lastTimestampMs }
+
+    /** Which of [roomIds] still have unread messages (asterisk stays, or clears). */
+    suspend fun stillUnread(roomIds: Set<String>): Set<String> {
+        if (roomIds.isEmpty()) return emptySet()
+        return getRooms().asSequence()
+            .filter { it.id in roomIds && it.unreadCount > 0 }
+            .map { it.id }
+            .toSet()
     }
 
     /**
@@ -1199,7 +1258,8 @@ object MatrixRepository {
         _restoreProgress.value = RestoreProgress()
         // A fresh login must not inherit the previous account's "all messages
         // restored" claim (2026-09-01; logout already clears all prefs).
-        ctx.chatsPrefs().edit().remove(KEY_RESTORE_COMPLETED).apply()
+        ctx.chatsPrefs().edit().remove(KEY_RESTORE_COMPLETED).remove(KEY_HISTORY_HEALED).apply()
+        historyHealSettled = false
         // Login happens with the tool foreground — start the open-only loop.
         syncWanted = true
         startSyncLoop()
@@ -1989,6 +2049,7 @@ object MatrixRepository {
     private fun settleRestoreFlow(prefs: ChatsPrefs) {
         prefs.edit().putBoolean(KEY_RESTORE_COMPLETED, true).apply()
         _restoreProgress.value = RestoreProgress(completed = true)
+        restoreSettled.complete(Unit)
         Diagnostics.record("restore flow settled without a backup")
     }
 
@@ -2031,6 +2092,7 @@ object MatrixRepository {
             }.getOrDefault(true)
             if (hasBackupSecret) {
                 android.util.Log.d(TAG, "restore: skipped — last run ${(now - lastRun) / 60_000}m ago")
+                restoreSettled.complete(Unit)
                 return
             }
             android.util.Log.w(TAG, "restore: cooldown active but backup secret missing — re-running to re-request it")
@@ -2120,6 +2182,12 @@ object MatrixRepository {
         _restoreProgress.value = RestoreProgress(scanning = true, roomsTotal = work.size)
         var roomsTouched = 0
         var scanned = 0
+        // Projection flush batching: each healed room used to recompute its row
+        // (serialized projection mutex) and republish the WHOLE room list — on
+        // a 224-room crawl that was 224 mutex round-trips + list rebuilds and
+        // JSON writes, a big part of the crawl's wall time. Flush every
+        // [RESTORE_PROJECTION_FLUSH_ROOMS] instead.
+        val healedRooms = ArrayList<String>()
         try {
             for ((roomId, _) in work) {
                 scanned++
@@ -2154,9 +2222,13 @@ object MatrixRepository {
                     // crawl's counter. Unconditional: the stopgap ts is
                     // indistinguishable from a real head, and the helper only
                     // bumps the published row when the ts actually improves.
-                    recomputeAndPublishProjectionRow(c, roomId.full)
+                    healedRooms += roomId.full
+                    if (healedRooms.size >= RESTORE_PROJECTION_FLUSH_ROOMS) {
+                        flushHealedProjectionRows(c, healedRooms)
+                    }
                 }
             }
+            flushHealedProjectionRows(c, healedRooms)
         } finally {
             _restoreProgress.value = _restoreProgress.value.copy(scanning = false)
         }
@@ -2172,10 +2244,14 @@ object MatrixRepository {
         // Account screen's "All messages restored" could only show in the
         // process that ran the crawl. Cleared at login / logout.
         prefs.edit().putBoolean(KEY_RESTORE_COMPLETED, true).apply()
+        restoreSettled.complete(Unit)
     }
 
     suspend fun logout() {
         val ctx = lightContext ?: return
+        // No session, no background checks: stop the alert job with the account.
+        runCatching { LightWork.cancel(ctx, CHECK_JOB_KEY) }
+        clearMessageAlert(ctx)
         initMutex.withLock {
             manualLogout = true
             val old = client
@@ -2227,6 +2303,7 @@ object MatrixRepository {
                 }
             }
             projectionTableReady = false
+            historyHealSettled = false
             ctx.cacheDir().resolve(MEDIA_DIR).deleteRecursively()
             ctx.chatsPrefs().edit().clear().apply()
             clearDiskCache()
@@ -2405,6 +2482,8 @@ object MatrixRepository {
         val roomsTotal = roomListCache.size
         val roomsResolved = roomListCache.values.count { it.nameResolved }
         val restore = _restoreProgress.value
+        val historyHealed = historyHealSettled ||
+            (lightContext?.chatsPrefs()?.getBoolean(KEY_HISTORY_HEALED, false) ?: false)
         // P2 stat: x = COUNT(*) of RoomProjection rows, n = joined rooms (the
         // list cache is the JOIN-filtered room set). One indexed COUNT on the
         // binder thread — the GetRooms handler runBlocks multi-second calls,
@@ -2433,7 +2512,12 @@ object MatrixRepository {
             restoreScanning = restore.scanning,
             restoreScanned = restore.scanned,
             restoreRoomsTotal = restore.roomsTotal,
-            restoreCompleted = restore.completed,
+            // The crawl restores room sessions only — the deep repair +
+            // recheck still fill missing/encrypted history for ~an hour after
+            // it "completes" (LP3 2026-12-12: status claimed restored while
+            // rooms still showed gaps). Claim it only once the heal settled.
+            restoreCompleted = restore.completed && historyHealed,
+            restoreHealing = restore.completed && !historyHealed,
             roomsProjected = roomsProjected,
             roomsJoined = roomsTotal,
             backfillRoomsDone = backfillProgress.value?.first ?: 0,
@@ -3283,21 +3367,34 @@ object MatrixRepository {
      * drive an Account-screen counter, so the list heals in lockstep with it.
      */
     private suspend fun recomputeAndPublishProjectionRow(c: MatrixClient, roomId: String) {
-        recomputeProjectionRows(c, listOf(RoomId(roomId)))
-        projectionRow(c, roomId)?.let { row ->
-            roomListCache[roomId]?.let { entry ->
-                if (row.lastRealTs > entry.room.lastTimestampMs) {
-                    roomListCache[roomId] = entry.copy(
-                        room = entry.room.copy(
-                            lastTimestampMs = row.lastRealTs,
-                            lastEventId = row.lastRealEventId ?: entry.room.lastEventId,
-                            lastMessage = entry.room.lastMessage.ifBlank { row.preview },
-                            unreadCount = row.unreadCount,
-                        ),
-                    )
+        flushHealedProjectionRows(c, mutableListOf(roomId))
+    }
+
+    /** Batched form of [recomputeAndPublishProjectionRow]: one projection
+     *  recompute for [roomIds], one cache overlay, one list publish. The crawl
+     *  flushes every [RESTORE_PROJECTION_FLUSH_ROOMS] rooms (a per-room publish
+     *  dominated the crawl: 224 mutex round-trips + list JSON writes). Consumes
+     *  the list (clears it). */
+    private suspend fun flushHealedProjectionRows(c: MatrixClient, roomIds: MutableList<String>) {
+        if (roomIds.isEmpty()) return
+        recomputeProjectionRows(c, roomIds.map { RoomId(it) })
+        for (roomId in roomIds) {
+            projectionRow(c, roomId)?.let { row ->
+                roomListCache[roomId]?.let { entry ->
+                    if (row.lastRealTs > entry.room.lastTimestampMs) {
+                        roomListCache[roomId] = entry.copy(
+                            room = entry.room.copy(
+                                lastTimestampMs = row.lastRealTs,
+                                lastEventId = row.lastRealEventId ?: entry.room.lastEventId,
+                                lastMessage = entry.room.lastMessage.ifBlank { row.preview },
+                                unreadCount = row.unreadCount,
+                            ),
+                        )
+                    }
                 }
             }
         }
+        roomIds.clear()
         publishRoomList()
     }
 
@@ -3485,7 +3582,7 @@ object MatrixRepository {
             c.room.getTimelineEvent(matrixRoomId, EventId(replyTargetId)).firstOrNull()
         } ?: return null to null
         return senderNameOf(c, matrixRoomId, target.event.sender) to
-            replyExcerptFor(target.content?.getOrNull() as? RoomMessageEventContent)
+            replyExcerptFor(resolvedContentOf(target) as? RoomMessageEventContent)
     }
 
     /** Inverse of [mediaMetaJsonOf]: the served media fields. */
@@ -3674,7 +3771,7 @@ object MatrixRepository {
      * their "Waiting for attachment …" notices never became photos).
      */
     private fun contentSignature(c: MatrixClient, te: TimelineEvent): String? {
-        val content = te.content?.getOrNull() ?: return null
+        val content = resolvedContentOf(te)
         if ((content as? RoomMessageEventContent)?.relatesTo is RelatesTo.Replace) return null
         val sender = te.event.sender.full
         // origin_server_ts is part of the signature: the dedup exists for the
@@ -4063,7 +4160,7 @@ object MatrixRepository {
                 c.room.getTimelineEvent(matrixRoomId, EventId(replyToEventId)).firstOrNull()
             }?.let { target ->
                 replyToSender = senderNameOf(c, matrixRoomId, target.event.sender)
-                (target.content?.getOrNull() as? RoomMessageEventContent.TextBased)?.let {
+                (resolvedContentOf(target) as? RoomMessageEventContent.TextBased)?.let {
                     replyToExcerpt = replyExcerptOf(it.body)
                 }
             }
@@ -6023,6 +6120,7 @@ object MatrixRepository {
         saveToCache: Boolean,
         logLabel: String,
         eventId: String,
+        floe: BeeperEnvelope.FloeFile? = null,
     ): ByteArray? {
         val encFile = file
         val mediaUrl = url
@@ -6046,7 +6144,12 @@ object MatrixRepository {
             return null
         }
         noteMediaFetchSuccess()
-        return result.getOrNull()?.toByteArray()
+        val bytes = result.getOrNull()?.toByteArray() ?: return null
+        if (floe == null) return bytes
+        return FloeDecrypt.decrypt(floe.key, floe.header, bytes) ?: run {
+            android.util.Log.w(TAG, "$logLabel: floe decrypt failed for $eventId")
+            null
+        }
     }
 
     /** [playVoiceNote]/[downloadVoiceNoteToCache]'s two-attempt fetch with the
@@ -6058,6 +6161,7 @@ object MatrixRepository {
         file: EncryptedFile?,
         url: String?,
         eventId: String,
+        floe: BeeperEnvelope.FloeFile? = null,
         timeoutLog: (attempt: Int) -> Unit = {},
         failureLog: (attempt: Int, exception: Throwable?) -> Unit,
     ): ByteArray? {
@@ -6085,7 +6189,12 @@ object MatrixRepository {
             download = result
             break
         }
-        return download?.getOrNull()?.toByteArray()?.takeIf { it.isNotEmpty() }
+        val downloaded = download?.getOrNull()?.toByteArray()?.takeIf { it.isNotEmpty() } ?: return null
+        if (floe == null) return downloaded
+        return FloeDecrypt.decrypt(floe.key, floe.header, downloaded) ?: run {
+            android.util.Log.w(TAG, "floe decrypt failed for $eventId")
+            null
+        }
     }
 
     /**
@@ -6198,7 +6307,7 @@ object MatrixRepository {
                 }
             }
         }
-        val content = te?.content?.getOrNull()
+        val content = resolvedContentOf(te)
         if (content == null && te?.content?.isFailure == true) {
             // An UNDECRYPTABLE note is not a non-audio row — the session
             // restore above ran; say what actually happened so a re-tap after
@@ -6222,6 +6331,7 @@ object MatrixRepository {
         // Each attempt is logged separately so a silent tap maps to one cause.
         val bytes = fetchMediaRetrying(
             c, file, url, eventId,
+            floe = floeOf(te),
             timeoutLog = { attempt ->
                 // withTimeoutOrNull fired — the fetch itself exceeded the
                 // budget (MEDIA_BUDGET_MS). Kept separate from the failure log
@@ -6532,11 +6642,13 @@ object MatrixRepository {
         matrixRoomId: RoomId,
         eventId: String,
         content: RoomMessageEventContent.FileBased.Audio,
+        floe: BeeperEnvelope.FloeFile? = null,
     ): java.io.File? {
         val ctx = lightContext ?: return null
         val (file, url) = mediaSourceOf(content) ?: return null
         val bytes = fetchMediaRetrying(
             c, file, url, eventId,
+            floe = floe,
             failureLog = { attempt, exception ->
                 android.util.Log.w(
                     TAG,
@@ -6575,17 +6687,17 @@ object MatrixRepository {
     private fun prefetchVoiceNotes(c: MatrixClient, matrixRoomId: RoomId, events: List<TimelineEvent>) {
         val ctx = lightContext ?: return
         for (te in events.asSequence()
-            .filter { it.content?.getOrNull() is RoomMessageEventContent.FileBased.Audio }
+            .filter { resolvedContentOf(it) is RoomMessageEventContent.FileBased.Audio }
             .take(VOICE_PREFETCH_COUNT)
         ) {
             val eventId = te.event.id.full
-            val content = te.content?.getOrNull() as? RoomMessageEventContent.FileBased.Audio ?: continue
+            val content = resolvedContentOf(te) as? RoomMessageEventContent.FileBased.Audio ?: continue
             if (!voicePrefetchInFlight.add(eventId)) continue
             scope.launch {
                 try {
                     val cached = voiceCacheFile(eventId)
                     val file = cached?.takeIf { it.exists() }
-                        ?: downloadVoiceNoteToCache(c, matrixRoomId, eventId, content)
+                        ?: downloadVoiceNoteToCache(c, matrixRoomId, eventId, content, floeOf(te))
                     // Length probe for bridged notes without info.duration
                     // (Signal — ): one prepare per note per
                     // process; the map hit skips it on later page builds.
@@ -6647,7 +6759,7 @@ object MatrixRepository {
         if (idx <= 0) return
         val finishedTs = events[idx].event.originTimestamp
         for (te in events.subList(0, idx).asReversed()) {
-            if (te.content?.getOrNull() !is RoomMessageEventContent.FileBased.Audio) continue
+            if (resolvedContentOf(te) !is RoomMessageEventContent.FileBased.Audio) continue
             if (te.event.originTimestamp - finishedTs > VOICE_AUTO_ADVANCE_WINDOW_MS) return
             android.util.Log.d(TAG, "autoPlayNextAudio: $finishedEventId -> ${te.event.id.full}")
             playVoiceNote(roomId, te.event.id.full)
@@ -6841,7 +6953,7 @@ object MatrixRepository {
         // decrypt is async) — re-read a few times before giving up, or the row
         // stays on its text fallback even though the media exists.
         val te = resolvedTimelineEvent(c, matrixRoomId, eventId)
-        val content = when (val raw = te?.content?.getOrNull()) {
+        val content = when (val raw = resolvedContentOf(te)) {
             // Beeper's RCS bridge sends direct photos as m.file with an image/*
             // mimetype instead of m.image — accept both,
             // or RCS image attachments stay on their text fallback forever.
@@ -6885,6 +6997,7 @@ object MatrixRepository {
             saveToCache = true,
             logLabel = "getMessageMedia",
             eventId = eventId,
+            floe = floeOf(te),
         )?.takeIf { it.isNotEmpty() } ?: return null
         val mime = content.info?.mimeType?.lowercase()
         val display = when {
@@ -6922,7 +7035,7 @@ object MatrixRepository {
         val ctx = lightContext ?: return false
         val matrixRoomId = RoomId(roomId)
         val te = resolvedTimelineEvent(c, matrixRoomId, eventId)
-        val content = when (val raw = te?.content?.getOrNull()) {
+        val content = when (val raw = resolvedContentOf(te)) {
             is RoomMessageEventContent.FileBased.Image -> raw
             is RoomMessageEventContent.FileBased.File ->
                 if (raw.info?.mimeType?.startsWith("image/", ignoreCase = true) == true) raw else null
@@ -6934,6 +7047,7 @@ object MatrixRepository {
             saveToCache = true,
             logLabel = "saveMessageImage",
             eventId = eventId,
+            floe = floeOf(te),
         )?.takeIf { it.isNotEmpty() } ?: return false
 
         // Save-to-gallery needs MediaStore (ContentResolver) — no tool-accessible
@@ -8579,8 +8693,10 @@ object MatrixRepository {
                     contactPhoneOf(c, roomId, contactId)
                         ?: bridgeContactIdentifier(c, contactId)
                 },
-                network = networks[key],
-                community = communities[key],
+                // Keep the earlier label when this build's map is partial —
+                // a missing key must not un-label a row (see [networkByRoom]).
+                network = networks[key] ?: prev?.room?.network,
+                community = communities[key] ?: prev?.room?.community,
                 archived = flags[key]?.archived ?: false,
                 pinned = flags[key]?.pinned ?: false,
                 muted = flags[key]?.muted ?: false,
@@ -8601,6 +8717,14 @@ object MatrixRepository {
     private var communityByRoomCache: Map<String, String> = emptyMap()
     @Volatile
     private var networkByRoomBuiltAtMs = 0L
+    /** Last build finished inside [NETWORK_MAP_BUDGET_MS]. Partial builds are
+     *  merged into the cache (never replacing earlier labels) and retried on a
+     *  shorter timer — on a large account the room-flow pass can exceed the
+     *  budget while sync writes are queued, and the cutoff lands at a
+     *  different space each time (WhatsApp's 325-child space was the observed
+     *  loser on the LP3, 2026-12-12). */
+    @Volatile
+    private var networkByRoomComplete = false
 
     /**
      * Maps each room id to its bridged-network label, from Beeper's
@@ -8674,7 +8798,8 @@ object MatrixRepository {
         rooms: Map<RoomId, Flow<MatrixRoom?>>,
     ): Pair<Map<String, String>, Map<String, String>> {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (networkByRoomCache.isNotEmpty() && now - networkByRoomBuiltAtMs < NETWORK_MAP_TTL_MS) {
+        val ttl = if (networkByRoomComplete) NETWORK_MAP_TTL_MS else NETWORK_MAP_PARTIAL_RETRY_MS
+        if (networkByRoomCache.isNotEmpty() && now - networkByRoomBuiltAtMs < ttl) {
             return networkByRoomCache to communityByRoomCache
         }
         val result = mutableMapOf<String, String>()
@@ -8682,6 +8807,7 @@ object MatrixRepository {
         // Community/group sub-spaces of account spaces inherit the account's
         // label (see below) — their ids are collected on the first pass.
         val groupSpaceChildren = mutableMapOf<String, Pair<String, String>>()
+        var completed = false
         withTimeoutOrNull(NETWORK_MAP_BUDGET_MS) {
             // Every space id (account spaces AND community/group spaces): an
             // account space's child that is itself a space is a sub-space
@@ -8727,11 +8853,23 @@ object MatrixRepository {
                     communities.putIfAbsent(childId, communityName)
                 }
             }
+            completed = true
         }
-        networkByRoomCache = result
-        communityByRoomCache = communities
+        // Merge, never replace: a build cut short by the budget must not drop
+        // labels an earlier build already established. ponytail: a room that
+        // genuinely leaves its network keeps a stale label until the process
+        // restarts — rebuild-from-scratch per process is the ceiling, acceptable
+        // for display-only grouping.
+        networkByRoomCache = networkByRoomCache + result
+        communityByRoomCache = communityByRoomCache + communities
+        networkByRoomComplete = completed
         networkByRoomBuiltAtMs = now
-        return result to communities
+        android.util.Log.d(
+            TAG,
+            "network map: ${result.size} labels, ${communities.size} communities, " +
+                "complete=$completed in ${android.os.SystemClock.elapsedRealtime() - now}ms",
+        )
+        return networkByRoomCache to communityByRoomCache
     }
 
     /** Pinned/archived/muted flags for one room, from synced Matrix/Beeper
@@ -9740,6 +9878,9 @@ object MatrixRepository {
     private fun observeClient(c: MatrixClient) {
         if (observedClient === c) return
         observedClient = c
+        // New session: re-arm the heal-sequencing gate (see observeClient's
+        // deep-repair launch + [restoreSettled]).
+        restoreSettled = kotlinx.coroutines.CompletableDeferred()
         projectionSession?.work?.cancel()
         val work = ProjectionWork<RoomId>(scope, PROJECTION_RECHECK_MS,
             onFailure = { android.util.Log.w(TAG, "projection refresh failed: ${it.message}") },
@@ -9794,6 +9935,13 @@ object MatrixRepository {
         }
         work.scope.launch {
             delay(THREAD_ROW_REPAIR_DELAY_MS)
+            // Sequence the two fresh-login healers (LP3 2026-12-12): running
+            // this crawl concurrently with the key-restore crawl starved the
+            // restore — 83% of its 87 min was 30 s stalls that ended only when
+            // this crawl's write batches paused. The key restore is what the
+            // user sees (the list); the row backfill is invisible history.
+            // Bounded wait: a skipped/wedged restore must not hold it forever.
+            withTimeoutOrNull(RESTORE_GATE_MAX_WAIT_MS) { restoreSettled.await() }
             runCatching { repairMissingThreadRowsDeep(c) }
                 .onFailure { android.util.Log.w(TAG, "thread-store deep repair failed: ${it.message}") }
         }
@@ -9872,6 +10020,17 @@ object MatrixRepository {
         prefs.edit().putBoolean(KEY_MEDIA_EDIT_HEAL_DONE, true).apply()
     }
 
+    /** Flags history as healed — the Account status may only claim "History
+     *  Restored" once every row-bearing event has a decrypted row and no
+     *  decrypt placeholders remain. Called from the deep repair's convergence
+     *  points; idempotent. */
+    private suspend fun maybeSettleHistoryHeal(c: MatrixClient) {
+        if (historyHealSettled || ThreadRowStore.pendingCount(c) != 0) return
+        historyHealSettled = true
+        lightContext?.chatsPrefs()?.edit()?.putBoolean(KEY_HISTORY_HEALED, true)?.apply()
+        android.util.Log.i(TAG, "thread-store heal settled — history fully restored")
+    }
+
     /**
      * The convergent continuation of [repairMissingThreadRows]: walks EVERY
      * room's full missing history (one bounded batch at a time, oldest-bound
@@ -9907,6 +10066,7 @@ object MatrixRepository {
                     runCatching { reconcileTs0Projections(c) }
                         .onFailure { android.util.Log.w(TAG, "ts-0 projection reconcile failed: ${it.message}") }
                 }
+                maybeSettleHistoryHeal(c)
                 delay(THREAD_ROW_REPAIR_DEEP_IDLE_MS)
                 continue
             }
@@ -9985,6 +10145,10 @@ object MatrixRepository {
                     runCatching { reconcileTs0Projections(c) }
                         .onFailure { android.util.Log.w(TAG, "ts-0 projection reconcile failed: ${it.message}") }
                 }
+                // Same convergence point as the empty-set branch: the room set
+                // never empties on rowless skips, so this is where a heal
+                // actually finishes.
+                maybeSettleHistoryHeal(c)
                 // Wait out the idle window rather than re-scanning hot.
                 delay(THREAD_ROW_REPAIR_DEEP_IDLE_MS)
             }
@@ -10239,11 +10403,19 @@ object MatrixRepository {
      *  projection's [PROJECTION_RECHECK_MS]. */
     private const val THREAD_ROW_RECHECK_MS = 30_000L
 
-    /** Per-recheck-pass placeholder cap (SPEC §2: bounded per pass). */
-    private const val THREAD_ROW_RECHECK_LIMIT = 50
+    /** Per-recheck-pass placeholder cap (SPEC §2: bounded per pass). 150 is
+     *  still bounded, but a fresh-login backlog (thousands of placeholders)
+     *  drains in a handful of passes instead of tens of minutes of 50-row
+     *  passes (LP3 2026-12-12: the last 484 placeholders took ~3 h at 8
+     *  rooms/pass). Steady state has near-zero pending, so this costs
+     *  nothing when there is nothing to heal. */
+    private const val THREAD_ROW_RECHECK_LIMIT = 150
 
-    /** Rooms served per recheck pass — one [restoreRoomSessions] call each. */
-    private const val THREAD_ROW_RECHECK_ROOMS = 8
+    /** Rooms served per recheck pass — one [restoreRoomSessions] call each.
+     *  Raised 8 → 24 for the same fresh-login reason: the pass then runs
+     *  back-to-back until the backlog clears, instead of idling on the 30 s
+     *  cadence. */
+    private const val THREAD_ROW_RECHECK_ROOMS = 24
 
     /** Recheck pass number — the rotating scan start ([recheckThreadStorePlaceholders]).
      *  In-memory is enough: within a process run the rotation wraps over the
@@ -11232,12 +11404,26 @@ object MatrixRepository {
         }, SYNC_STOP_DELAY_MS)
     }
 
+    /** Resolved content, with Beeper's send-status envelope unwrapped to the
+     *  real m.* content — its WhatsApp bridge packs disappearing-chat media
+     *  that way and Trixnity types it [UnknownEventContent] ([BeeperEnvelope]). */
+    private fun resolvedContentOf(te: TimelineEvent?): EventContent? {
+        val content = te?.content?.getOrNull() ?: return null
+        val raw = BeeperEnvelope.rawOf(content) ?: return content
+        return BeeperEnvelope.messageOf(raw) ?: content
+    }
+
+    /** FLOE key + header when the event is a wrapped disappearing-chat
+     *  attachment; the media fetch decrypts its downloaded bytes with it. */
+    private fun floeOf(te: TimelineEvent?): BeeperEnvelope.FloeFile? =
+        BeeperEnvelope.floeOf(BeeperEnvelope.rawOf(te?.content?.getOrNull()))
+
     /** True for m.replace edit events — Beeper re-imports old media as edits
      *  (new events referencing originals we never sync); Matrix semantics make
      *  them replace their target, never a row, so they render as nothing here:
      *  dropped from pages, previews, and notifications. */
     private fun isReplaceEdit(te: TimelineEvent): Boolean {
-        val content = te.content?.getOrNull()
+        val content = resolvedContentOf(te)
         return content is RoomMessageEventContent && content.relatesTo is RelatesTo.Replace
     }
 
@@ -11247,7 +11433,7 @@ object MatrixRepository {
      *  "[Encrypted]" placeholders, so they count as renderable. */
     private fun isRenderableRow(te: TimelineEvent): Boolean {
         if (isReplaceEdit(te)) return false
-        val content = te.content?.getOrNull()
+        val content = resolvedContentOf(te)
         return content is RoomMessageEventContent ||
             (content == null && te.event.content is EncryptedMessageEventContent)
     }
@@ -11291,7 +11477,7 @@ object MatrixRepository {
         // audio event as a playable voice-note row (played via PlayVoiceNote);
         // every other showable event renders as text. Text bodies are the full
         // message — the 80-char preview cap is only for the room list.
-        val content = te.content?.getOrNull()?.let { orig ->
+        val content = resolvedContentOf(te)?.let { orig ->
             // A bridge media edit (m.replace) rewrites a pending m.notice into
             // the real m.image/m.video/m.audio — classify the row from the
             // edit's new content, or it stays a system line wearing the edited
@@ -11427,7 +11613,7 @@ object MatrixRepository {
                 c.room.getTimelineEvent(roomId, EventId(replyTargetId)).firstOrNull()
             }?.let { target ->
                 replyToSender = senderNameOf(c, roomId, target.event.sender)
-                replyToExcerpt = replyExcerptFor(target.content?.getOrNull() as? RoomMessageEventContent)
+                replyToExcerpt = replyExcerptFor(resolvedContentOf(target) as? RoomMessageEventContent)
             }
         }
         return ChatsMethods.GetMessages.Message(
@@ -11531,7 +11717,7 @@ object MatrixRepository {
         // The decrypted content first: for a decrypted event the raw event
         // content is still the m.room.encrypted payload, so it must not shadow
         // the resolved content.
-        val content = te.content?.getOrNull()
+        val content = resolvedContentOf(te)
         // m.replace edits (Beeper's re-imported media) never become a preview —
         // see [messageFrom].
         if (isReplaceEdit(te)) return null
@@ -11640,6 +11826,8 @@ object MatrixRepository {
     private const val FLOOD_CONTEXT_TTL_MS = 10_000L
     /** Rebuild the network map at most this often (space membership is stable). */
     private const val NETWORK_MAP_TTL_MS = 300_000L
+    /** Retry cadence after a budget-truncated network map (see [networkByRoom]). */
+    private const val NETWORK_MAP_PARTIAL_RETRY_MS = 60_000L
 
     /** Network-label heal cadence (see [networkHealLaunched]): retry every
      *  2 min up to 20 min — the space rooms land within the initial sync. */
@@ -11693,6 +11881,12 @@ object MatrixRepository {
      *  the preemptive crawl). */
     private const val RESTORE_ROOM_BUDGET_MS = 6_000L
     private const val RESTORE_ROOM_EVENTS = 40L
+    /** Rooms per batched projection recompute + list publish during the crawl. */
+    private const val RESTORE_PROJECTION_FLUSH_ROOMS = 20
+    /** Upper bound on the ThreadRow deep repair's wait for the key-restore flow
+     *  to settle. The normal path completes the gate at crawl end; the cap only
+     *  unblocks the repair if the crawl wedged or the device never verified. */
+    private const val RESTORE_GATE_MAX_WAIT_MS = 30 * 60_000L
     private const val FETCH_TIMEOUT_SECONDS = 5L
     /** Max extra chain walks an older page may take to skip a run of dropped
      *  events (the m.replace edit wall) before giving up — bounded so a

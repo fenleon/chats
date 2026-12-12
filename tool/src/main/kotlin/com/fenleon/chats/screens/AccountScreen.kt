@@ -981,8 +981,10 @@ private fun OneLineValue(text: String, modifier: Modifier = Modifier) {
 
 /** The history-recovery row (LP3 feedback 2026-10-14): the "Recovery status"
  *  label over the key-backup restore crawl — "restoring x of y rooms" while
- *  it runs, "History Restored" once settled (the flag is persisted, so a
- *  healthy install shows it immediately). Not clickable. */
+ *  it runs, "restoring messages…" while the background heal still fills
+ *  missing/encrypted history, "History Restored" once both settled (the
+ *  flags are persisted, so a healthy install shows it immediately). Not
+ *  clickable. */
 @Composable
 private fun RecoveryRow(connection: ChatsMethods.GetConnectionState.Response?) {
     Column(
@@ -993,6 +995,7 @@ private fun RecoveryRow(connection: ChatsMethods.GetConnectionState.Response?) {
             when {
                 state.restoreScanning && state.restoreRoomsTotal > 0 ->
                     "restoring ${state.restoreScanned} of ${state.restoreRoomsTotal} rooms"
+                state.restoreHealing -> "restoring messages…"
                 state.restoreCompleted -> "History Restored"
                 else -> "checking…"
             }
