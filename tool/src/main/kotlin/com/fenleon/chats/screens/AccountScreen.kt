@@ -15,8 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.TextAutoSize
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -24,17 +22,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.fenleon.chats.ChatClient
 import com.fenleon.chats.R
-import com.fenleon.chats.server.MatrixRepository
-import com.fenleon.chats.server.SyncHealth
 import com.thelightphone.lp3Keyboard.ui.KeyboardOptions
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
@@ -65,7 +58,8 @@ import kotlinx.coroutines.launch
 
 /**
  * The account panel: login setup, account status, and device verification —
- * moved out of Settings. Reachable from Settings → Account.
+ * moved out of Settings. Sync/recovery status lives in the separate Messages
+ * panel. Reachable from Settings → Account.
  */
 class AccountViewModel : LightViewModel<Unit>() {
 
@@ -87,7 +81,6 @@ class AccountViewModel : LightViewModel<Unit>() {
 
     val account = MutableStateFlow<ChatsMethods.GetAccountState.Response?>(null)
     val connection = MutableStateFlow<ChatsMethods.GetConnectionState.Response?>(null)
-    val delivery = MutableStateFlow<MatrixRepository.DeliveryHealth?>(null)
     val e2ee = MutableStateFlow<ChatsMethods.GetE2eeState.Response?>(null)
     /**
      * Whether the e2ee verdict has settled. The first read on a cold trust
@@ -151,7 +144,6 @@ class AccountViewModel : LightViewModel<Unit>() {
             val state = ChatClient.accountState()
             account.value = state
             connection.value = ChatClient.connectionState()
-            delivery.value = ChatClient.deliveryHealth()
             val newE2ee = ChatClient.e2eeState()
             val prev = e2ee.value
             e2ee.value = newE2ee
@@ -308,7 +300,6 @@ class AccountScreen(sealedActivity: SealedLightActivity) :
         val tokenLogin by viewModel.tokenLogin.collectAsState()
         val account by viewModel.account.collectAsState()
         val connection by viewModel.connection.collectAsState()
-        val delivery by viewModel.delivery.collectAsState()
         val e2ee by viewModel.e2ee.collectAsState()
         val e2eeSettled by viewModel.e2eeSettled.collectAsState()
         val verification by viewModel.verification.collectAsState()
@@ -343,30 +334,10 @@ class AccountScreen(sealedActivity: SealedLightActivity) :
                         modifier = Modifier.padding(top = 0.5f.gridUnitsAsDp()),
                     ) {
                         if (account?.loggedIn == true) {
-                            // Logged in: four rows (LP3 feedback 2026-10-14) —
-                            // read-only sync status, Manual Sync Now,
-                            // verification status, Log Out. The login form
+                            // Logged in: verification status and Log Out. The
+                            // sync/recovery rows moved to Settings → Messages
+                            // (LP3 feedback 2026-12-13); the login form
                             // (email/code) would be dead weight here.
-                            SyncStatusRow(
-                                connection = connection,
-                                delivery = delivery,
-                            )
-                            // Manual Sync Now: kicks a real round now — the
-                            // success stamps last-updated and bumps the
-                            // revision, which refetches this screen — then
-                            // opens the confirming popover.
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .lightClickable(onClick = {
-                                        ChatClient.syncNow()
-                                        navigateTo(screenFactory = { SyncingPanel(it) })
-                                    })
-                                    .padding(horizontal = 2f.gridUnitsAsDp(), vertical = 0.75f.gridUnitsAsDp()),
-                            ) {
-                                LightText(text = "Manual Sync Now", variant = LightTextVariant.Heading)
-                            }
-                            RecoveryRow(connection = connection)
                             EncryptionRow(
                                 e2ee = e2ee,
                                 settled = e2eeSettled,
@@ -889,121 +860,6 @@ class LogoutConfirmPanel(
                 )
             }
         }
-    }
-}
-
-/** Item 1 of the logged-in Account panel (LP3 feedback 2026-10-14): a
- *  read-only status row — the "Message sync status" label over the current
- *  status: "last updated X ago" once the round is settled, else the working
- *  word alone ("syncing", "offline" — no health suffix; the age lives in the
- *  settled value, LP3 feedback 2026-10-14). Not clickable — Manual Sync Now
- *  is its own row below. History recovery is a separate row ([RecoveryRow]),
- *  so settled no longer waits on the key-backup restore. Values lowercase —
- *  dynamic status words read as state, not headings. */
-@Composable
-private fun SyncStatusRow(
-    connection: ChatsMethods.GetConnectionState.Response?,
-    delivery: MatrixRepository.DeliveryHealth?,
-) {
-    Column(
-        modifier = Modifier.padding(horizontal = 2f.gridUnitsAsDp(), vertical = 0.75f.gridUnitsAsDp()),
-    ) {
-        LightText(text = "Message sync status", variant = LightTextVariant.Detail)
-        val syncedSettled = connection?.let { state ->
-            val backfillSettled = state.backfillRoomsTotal == 0 ||
-                state.backfillRoomsDone >= state.backfillRoomsTotal
-            val storeCaughtUp = state.roomsJoined > 0 &&
-                state.roomsProjected >= state.roomsJoined
-            state.state == "syncing" && storeCaughtUp && backfillSettled
-        } == true
-        val value = if (syncedSettled) {
-            delivery?.lastSuccessfulRoundAtMs
-                ?.takeIf { it > 0 }
-                ?.let {
-                    val age = SyncHealth.ago(System.currentTimeMillis() - it)
-                    if (age == "just now") "last updated $age" else "last updated $age ago"
-                }
-                ?: "never synced"
-        } else {
-            connection?.let { state ->
-                val backfillRunning = state.backfillRoomsTotal > 0 &&
-                    state.backfillRoomsDone < state.backfillRoomsTotal
-                when {
-                    backfillRunning ->
-                        "syncing messages… ${state.backfillRoomsDone} of ${state.backfillRoomsTotal}"
-                    state.state == "offline" -> "offline"
-                    // Trixnity reports INITIAL_SYNC (mapped to "connecting") for
-                    // the WHOLE first sync round — many minutes on a large
-                    // account, while the room list is already visibly populated.
-                    // Once rooms have landed, "connecting" reads as a lie: the
-                    // sync is actively working — say syncing.
-                    state.state == "connecting" && state.roomsTotal > 0 -> "syncing"
-                    state.state == "connecting" -> "connecting"
-                    state.state == "syncing" -> "syncing"
-                    else -> state.state
-                }
-            } ?: "…"
-        }
-        OneLineValue(
-            text = value,
-            // The value sits almost touching the label — pulled up into the
-            // label's descender space (same value-row anatomy as ServerRow).
-            modifier = Modifier.offset(y = (-3).dp),
-        )
-    }
-}
-
-/** Status value that never wraps: the font steps down from Heading toward
- *  Fine (the SDK's own typography tokens) until the text fits one line —
- *  "syncing messages… 0 of 230" shrinks instead of wrapping (LP3 feedback
- *  2026-10-20). Compose's TextAutoSize scales continuously between the two
- *  token sizes; the tokens are design units the SDK scales by screen height
- *  (LightGrid's private ×screenHeight/600 rule, reproduced here because
- *  `scaledForScreenHeight` is internal — revisit if the SDK grows a public
- *  one-line-fit helper). Gate-safe: no local SDK patch involved. */
-@Composable
-private fun OneLineValue(text: String, modifier: Modifier = Modifier) {
-    val typography = LightThemeTokens.typography
-    val scale = LocalConfiguration.current.screenHeightDp.toFloat() / 600f
-    fun scaled(style: TextStyle) = style.copy(fontSize = (style.fontSize.value * scale).sp)
-    Text(
-        text = text,
-        modifier = modifier,
-        color = LightThemeTokens.colors.content,
-        style = scaled(typography.heading),
-        maxLines = 1,
-        autoSize = TextAutoSize.StepBased(
-            scaled(typography.fine).fontSize,
-            scaled(typography.heading).fontSize,
-        ),
-    )
-}
-
-/** The history-recovery row (LP3 feedback 2026-10-14): the "Recovery status"
- *  label over the key-backup restore crawl — "restoring x of y rooms" while
- *  it runs, "restoring messages…" while the background heal still fills
- *  missing/encrypted history, "History Restored" once both settled (the
- *  flags are persisted, so a healthy install shows it immediately). Not
- *  clickable. */
-@Composable
-private fun RecoveryRow(connection: ChatsMethods.GetConnectionState.Response?) {
-    Column(
-        modifier = Modifier.padding(horizontal = 2f.gridUnitsAsDp(), vertical = 0.75f.gridUnitsAsDp()),
-    ) {
-        LightText(text = "Recovery status", variant = LightTextVariant.Detail)
-        val value = connection?.let { state ->
-            when {
-                state.restoreScanning && state.restoreRoomsTotal > 0 ->
-                    "restoring ${state.restoreScanned} of ${state.restoreRoomsTotal} rooms"
-                state.restoreHealing -> "restoring messages…"
-                state.restoreCompleted -> "History Restored"
-                else -> "checking…"
-            }
-        } ?: "checking…"
-        OneLineValue(
-            text = value,
-            modifier = Modifier.offset(y = (-3).dp),
-        )
     }
 }
 

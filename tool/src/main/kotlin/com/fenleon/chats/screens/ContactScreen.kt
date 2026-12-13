@@ -10,12 +10,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import com.fenleon.chats.ChatLabels
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.ui.LightBarButton
@@ -114,6 +116,9 @@ class ContactScreen(
         val isMuted by muted.collectAsState()
         val isPinned by pinned.collectAsState()
         val isArchived by archived.collectAsState()
+        val labelAssignments by ChatLabels.assignments.collectAsState()
+        val label = labelAssignments[roomId]
+        LaunchedEffect(Unit) { ChatLabels.load(lightContext) }
 
         LightTheme(colors = themeColors) {
             Column(
@@ -180,6 +185,20 @@ class ContactScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     ToggleButton(if (isPinned) "UNPIN" else "PIN", onTogglePin)
+                    // Custom label: below PIN, above MUTE (LP3 feedback
+                    // 2026-12-13). Unlabelled → LABEL opens the picker
+                    // (ADD NEW / rename live there); labelled → UNLABEL
+                    // clears it here (feedback 2026-12-13: no NO LABEL row).
+                    ToggleButton(
+                        if (label != null) "UNLABEL" else "LABEL",
+                        onClick = {
+                            if (label != null) {
+                                ChatLabels.assign(lightContext, roomId, null)
+                            } else {
+                                navigateTo(screenFactory = { LabelPickerScreen(it, roomId) })
+                            }
+                        },
+                    )
                     ToggleButton(if (isMuted) "UNMUTE" else "MUTE", onToggleMute)
                     ToggleButton(if (isArchived) "UNARCHIVE" else "ARCHIVE", onToggleArchive)
                 }

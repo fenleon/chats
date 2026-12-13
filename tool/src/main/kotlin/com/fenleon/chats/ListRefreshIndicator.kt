@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 object ListRefreshIndicator {
 
     /** Label shown while conversation-list refresh work is active. */
-    const val LABEL = "refreshing\u2026"
+    const val LABEL = "syncing\u2026"
 
     /** Ignore sub-100ms work bursts so fast cache hits do not flicker. */
     const val SHOW_DELAY_MS = 100L

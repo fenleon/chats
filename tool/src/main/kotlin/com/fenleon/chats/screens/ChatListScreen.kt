@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.fenleon.chats.ChatClient
+import com.fenleon.chats.ChatLabels
 import com.fenleon.chats.ChatSettings
 import com.fenleon.chats.ListRefreshIndicator
 import com.fenleon.chats.MessageAlertStore
@@ -100,6 +101,8 @@ class ChatListViewModel : LightViewModel<Unit>() {
     val openRoom = MutableStateFlow<ChatsMethods.GetRooms.Room?>(null)
     /** Selected bridged-network label (Phase 7); null = all networks. */
     val networkFilter = MutableStateFlow<String?>(null)
+    /** Selected custom label (Networks → labels); null = no label filter. */
+    val labelFilter = MutableStateFlow<String?>(null)
 
     /**
      * Contact-panel state for the long-press entry: long-pressing
@@ -379,7 +382,19 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
         val visibleCount by viewModel.visibleCount.collectAsState()
         val pendingRoom by viewModel.openRoom.collectAsState()
         val networkFilter by viewModel.networkFilter.collectAsState()
+        val labelFilter by viewModel.labelFilter.collectAsState()
+        val labels by ChatLabels.labels.collectAsState()
+        val labelAssignments by ChatLabels.assignments.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
+        // Custom labels are tool-local (DataStore); load once per screen.
+        LaunchedEffect(Unit) { ChatLabels.load(lightContext) }
+        // A deleted/renamed label must not leave the list stuck on a filter
+        // with no rooms — fall back to All.
+        LaunchedEffect(labels, labelFilter) {
+            if (labelFilter != null && labelFilter !in labels) {
+                viewModel.labelFilter.value = null
+            }
+        }
         // Re-arm the alert check on every tool start: its schedule survives
         // restarts, but the stored interval is the source of truth (Off
         // cancels it), and a fresh login has none yet.
@@ -402,9 +417,16 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
         // rooms, notice/state-only rooms the resolver parked) hide
         // like Beeper's inbox — they carry no chat content, only
         // Contacts/Search still list them.
-        val filteredRooms = remember(rooms, networkFilter) {
+        // A custom-label filter narrows to the rooms assigned that label;
+        // otherwise the network filter applies (null = all).
+        val filteredRooms = remember(rooms, networkFilter, labelFilter, labelAssignments) {
             rooms.filter { room ->
-                (networkFilter == null || room.network == networkFilter) &&
+                val matchesFilter = if (labelFilter != null) {
+                    labelAssignments[room.id] == labelFilter
+                } else {
+                    networkFilter == null || room.network == networkFilter
+                }
+                matchesFilter &&
                     !(room.archived && !room.pinned) && // archived hidden unless pinned wins
                     !(!room.pinned && room.lastTimestampMs == 0L)
             }.sortedByDescending { it.pinned } // stable — server recency holds within groups
@@ -435,7 +457,7 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
             }
         }
 
-        // Switching the filter (network selection) returns the
+        // Switching the filter (network or label selection) returns the
         // list to the top — the user expects the newest conversations, not a
         // stale scroll position from the previous filter. Guarded so it fires
         // only on an actual filter CHANGE: the screen fully re-composes on
@@ -443,10 +465,11 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
         // the top each time. The guard remembers the filter
         // that last triggered the reset; a fresh composition re-initializes
         // it to the current filter, so a plain return is a no-op.
-        var filterAtLastReset by remember { mutableStateOf(networkFilter) }
-        LaunchedEffect(networkFilter) {
-            if (networkFilter != filterAtLastReset) {
-                filterAtLastReset = networkFilter
+        val activeFilter = labelFilter to networkFilter
+        var filterAtLastReset by remember { mutableStateOf(activeFilter) }
+        LaunchedEffect(activeFilter) {
+            if (activeFilter != filterAtLastReset) {
+                filterAtLastReset = activeFilter
                 listState.requestScrollToItem(0)
             }
         }
@@ -564,17 +587,38 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                 // bar, so the header height matches every other titled screen.
                 // The null left/right slots render as
                 // spacers, so the title stays centered.
-                val activeAccount = networkFilter
+                val activeAccount = labelFilter ?: networkFilter
                 if (activeAccount != null) {
                     LightTopBar(
-                        center = if (showRefreshing) {
-                            LightTopBarCenter.TwoLineDetail(
-                                line1 = activeAccount,
-                                line2 = ListRefreshIndicator.LABEL,
-                            )
-                        } else {
-                            LightTopBarCenter.Text(activeAccount)
-                        },
+                        // Refreshing replaces the title rather than stacking
+                        // under it. A custom label's title opens its rename
+                        // editor (only labels rename; networks don't).
+                        center = LightTopBarCenter.Text(
+                            text = if (showRefreshing) {
+                                ListRefreshIndicator.LABEL
+                            } else {
+                                activeAccount
+                            },
+                            onClick = labelFilter
+                                ?.takeUnless { showRefreshing }
+                                ?.let { label ->
+                                    {
+                                        navigateTo(
+                                            screenFactory = {
+                                                LabelEditorScreen(it, "Rename label", label)
+                                            },
+                                        ) { name ->
+                                            if (name != null) {
+                                                val stored =
+                                                    ChatLabels.rename(lightContext, label, name)
+                                                if (stored != null) {
+                                                    viewModel.labelFilter.value = stored
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                        ),
                     )
                 } else {
                     Box(
@@ -586,7 +630,9 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                         if (showRefreshing) {
                             LightText(
                                 text = ListRefreshIndicator.LABEL,
-                                variant = LightTextVariant.Superfine,
+                                // Same size as a filtered feed's title (the
+                                // top bar's Fine).
+                                variant = LightTextVariant.Fine,
                                 align = TextAlign.Center,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -603,7 +649,7 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                                 // Grace window: the restore hasn't exceeded the
                                 // placeholder delay yet — paint nothing rather
                                 // than flash a second loading style (or a false
-                                // "No account"/"No conversations.") right under
+                                // "No account"/"No conversations") right under
                                 // the system splash.
                                 loading && rooms.isEmpty() && !showRestoreText -> {}
                                 // First login / restored session: the initial sync
@@ -631,7 +677,8 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                                 // or the initial "connecting" state on a logged-in
                                 // account whose rooms haven't landed yet. Otherwise
                                 // (logged in, rooms empty or all filtered out) the
-                                // calm "No conversations.".
+                                // calm "No conversations", or the label hint when a
+                                // custom label is the active filter.
                                 account?.loggedIn != true -> StatusText(
                                     if (connection?.state == "offline") {
                                         "Sign in again — open Settings."
@@ -640,7 +687,10 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                                     },
                                 )
                                 connecting -> StatusText(LOADING_TEXT)
-                                else -> StatusText("No conversations.")
+                                labelFilter != null -> StatusText(
+                                    "Add contacts by labeling them in their contact panel",
+                                )
+                                else -> StatusText("No conversations")
                             }
                         }
                     }
@@ -667,9 +717,19 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                             icon = LightIcons.LIST,
                             onClick = {
                                 navigateTo(
-                                    screenFactory = { AccountsScreen(it, networks, networkFilter) },
+                                    screenFactory = {
+                                        AccountsScreen(
+                                            it,
+                                            networks,
+                                            selectedNetwork = networkFilter,
+                                            selectedLabel = labelFilter,
+                                        )
+                                    },
                                 ) { choice ->
-                                    viewModel.networkFilter.value = choice?.label
+                                    viewModel.networkFilter.value =
+                                        if (choice != null && !choice.custom) choice.label else null
+                                    viewModel.labelFilter.value =
+                                        if (choice != null && choice.custom) choice.label else null
                                 }
                             },
                             contentDescription = "Networks",

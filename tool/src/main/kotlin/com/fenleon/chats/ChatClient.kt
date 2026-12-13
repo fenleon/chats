@@ -258,11 +258,6 @@ object ChatClient {
             null
         }
 
-    /** Saves an image message to the device's Pictures/Chats album
-     *  (photo viewer save button, 2026-09-03). */
-    suspend fun saveMessageImage(roomId: String, eventId: String): Boolean =
-        runCatching { MatrixRepository.saveMessageImage(roomId, eventId) }.getOrDefault(false)
-
     /**
      * Toggles voice-note playback: plays [eventId], or stops
      * it if it is already the one playing. @return (nowPlaying, error) — the

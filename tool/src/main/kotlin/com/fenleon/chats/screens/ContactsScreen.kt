@@ -2,6 +2,7 @@ package com.fenleon.chats.screens
 
 import com.fenleon.chats.ChatsMethods
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,14 +16,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.fenleon.chats.ChatClient
 import com.fenleon.chats.contactIdentifier
 import com.fenleon.chats.roomMatchesQuery
+import com.fenleon.chats.server.MatrixRepository
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
@@ -82,6 +86,56 @@ class ContactsViewModel(
     val query = MutableStateFlow("")
     /** All rooms the companion reports; filtered + grouped by [entries]. */
     val rooms = MutableStateFlow(seedRooms)
+
+    /**
+     * Contact-panel state for the long-press entry (the chat list's pattern):
+     * seeded from the row's flags and kept live by the repository's roomFlags
+     * flow while the panel is open.
+     */
+    val panelMuted = MutableStateFlow(false)
+    val panelPinned = MutableStateFlow(false)
+    val panelArchived = MutableStateFlow(false)
+    private var panelRoomId: String? = null
+
+    init {
+        viewModelScope.launch {
+            MatrixRepository.roomFlags.collect { flags ->
+                val id = panelRoomId ?: return@collect
+                flags[id]?.let { f ->
+                    panelMuted.value = f.muted
+                    panelPinned.value = f.pinned
+                    panelArchived.value = f.archived
+                }
+            }
+        }
+    }
+
+    /** Seeds the panel from the row (the flow's fresher value wins). */
+    fun openContactPanel(room: ChatsMethods.GetRooms.Room) {
+        panelRoomId = room.id
+        MatrixRepository.roomFlags.value[room.id]?.let { f ->
+            panelMuted.value = f.muted
+            panelPinned.value = f.pinned
+            panelArchived.value = f.archived
+        } ?: run {
+            panelMuted.value = room.muted
+            panelPinned.value = room.pinned
+            panelArchived.value = room.archived
+        }
+    }
+
+    fun closeContactPanel() {
+        panelRoomId = null
+    }
+
+    fun togglePanelMuted() =
+        viewModelScope.toggleAndPersist(panelMuted, { panelRoomId }, ChatClient::setRoomMuted)
+
+    fun togglePanelPinned() =
+        viewModelScope.toggleAndPersist(panelPinned, { panelRoomId }, ChatClient::setRoomPinned)
+
+    fun togglePanelArchived() =
+        viewModelScope.toggleAndPersist(panelArchived, { panelRoomId }, ChatClient::setRoomArchived)
 
     private var pollJob: Job? = null
 
@@ -262,6 +316,9 @@ class ContactsScreen(
                                     // (WhatsApp community groups).
                                     subtext = subtext,
                                     onOpen = { openThread(contact) },
+                                    // Long-press opens the contact panel; back
+                                    // returns here (the search results).
+                                    onLongPress = { openContactPanel(contact) },
                                 )
                             }
                         }
@@ -275,6 +332,28 @@ class ContactsScreen(
         // Back from the thread pops the contacts list too — lands on the main
         // list, same as search (feedback 2026-08-22).
         navigateTo(screenFactory = { ThreadScreen(it, contact.room) }) { goBack() }
+    }
+
+    private fun openContactPanel(contact: ContactsViewModel.Contact) {
+        val room = contact.room
+        viewModel.openContactPanel(room)
+        navigateTo(screenFactory = {
+            ContactScreen(
+                it,
+                room.id,
+                room.name,
+                room.network,
+                community = room.community,
+                contactIdentifier(room.contactId, room.name, room.contactPhone),
+                room.contactPhone,
+                muted = viewModel.panelMuted,
+                onToggleMute = viewModel::togglePanelMuted,
+                pinned = viewModel.panelPinned,
+                onTogglePin = viewModel::togglePanelPinned,
+                archived = viewModel.panelArchived,
+                onToggleArchive = viewModel::togglePanelArchived,
+            )
+        }) { viewModel.closeContactPanel() }
     }
 
     private fun openSearch() {
@@ -365,11 +444,28 @@ private fun ContactRow(
     contact: ContactsViewModel.Contact,
     subtext: String?,
     onOpen: () -> Unit,
+    onLongPress: () -> Unit,
 ) {
+    val currentOnOpen by rememberUpdatedState(onOpen)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val buzz = rememberHapticBuzz()
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .lightClickable(onClick = onOpen)
+            // Tap opens the thread; long-press opens the contact panel —
+            // trigger-only haptics, like the room rows.
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = {
+                        buzz()
+                        currentOnOpen()
+                    },
+                    onLongPress = {
+                        buzz()
+                        currentOnLongPress()
+                    },
+                )
+            }
             .padding(
                 start = 1.75f.gridUnitsAsDp(),
                 end = 0.5f.gridUnitsAsDp(),

@@ -9,7 +9,6 @@ import com.fenleon.chats.clearMessageAlert
 import com.thelightphone.sdk.LightWork
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.webkit.MimeTypeMap
 import com.fenleon.chats.BuildConfig
 import com.fenleon.chats.server.MatrixRepository.ChatConnectionState
 import com.thelightphone.sdk.SealedLightContext
@@ -358,6 +357,10 @@ object MatrixRepository {
     private const val KEY_FULL_RESYNC_PENDING = "full_resync_pending"
     private const val DB_NAME = "matrix_client"
     private const val MEDIA_DIR = "matrix_media"
+    /** Display JPEGs persisted under filesDir so photos paint without
+     *  refetching/recompressing after a process restart. */
+    private const val DISPLAY_MEDIA_DIR = "media_display"
+    private const val DISPLAY_MEDIA_MAX_BYTES = 256L * 1024 * 1024
 
     /**
      * The Room database lives under the SDK-exposed [SealedLightContext.filesDir]
@@ -2305,6 +2308,7 @@ object MatrixRepository {
             projectionTableReady = false
             historyHealSettled = false
             ctx.cacheDir().resolve(MEDIA_DIR).deleteRecursively()
+            ctx.displayMediaDir().deleteRecursively()
             ctx.chatsPrefs().edit().clear().apply()
             clearDiskCache()
             sessionExpired = false
@@ -6948,6 +6952,23 @@ object MatrixRepository {
             if (client !== c) return null
             mediaCache[cacheKey]?.let { return it }
         }
+        // Persistent display cache: a cold process paints the photo without
+        // refetching or recompressing it.
+        val ctxForMedia = lightContext
+        val displayFile = ctxForMedia?.let {
+            java.io.File(it.displayMediaDir(), displayCacheName(cacheKey))
+        }
+        if (displayFile != null) {
+            runCatching { displayFile.readBytes() }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { cached ->
+                    synchronized(mediaCache) {
+                        if (client === c) mediaCache.put(cacheKey, cached)
+                    }
+                    return cached
+                }
+        }
         val matrixRoomId = RoomId(roomId)
         // The event's content can lag its first read on encrypted rooms (the
         // decrypt is async) — re-read a few times before giving up, or the row
@@ -7014,6 +7035,19 @@ object MatrixRepository {
             mime == "image/gif" -> bytes
             else -> compressImage(bytes, DISPLAY_MAX_DIMENSION, DISPLAY_JPEG_QUALITY)
         } ?: return null
+        if (displayFile != null && ctxForMedia != null) {
+            runCatching {
+                displayFile.parentFile?.mkdirs()
+                // Atomic-ish: readers never see a half-written JPEG.
+                val tmp = java.io.File(displayFile.parentFile, "${displayFile.name}.tmp")
+                tmp.writeBytes(display)
+                if (!tmp.renameTo(displayFile)) {
+                    tmp.delete()
+                    displayFile.writeBytes(display)
+                }
+                pruneDisplayMedia(ctxForMedia)
+            }
+        }
         return synchronized(mediaCache) {
             if (client !== c) null else {
                 mediaCache.put(cacheKey, display)
@@ -7022,41 +7056,27 @@ object MatrixRepository {
         }
     }
 
-    /**
-     * Saves an image message's original bytes to the device's Pictures/Chats
-     * album (photo viewer save button). The original is re-fetched
-     * (Trixnity's media cache hits after a view) rather than saving the
-     * viewer's downscaled display JPEG. App-contributed media needs no storage
-     * permission on API 29+.
-     */
-    suspend fun saveMessageImage(roomId: String, eventId: String): Boolean {
-        val c = client ?: return false
-        if (eventId.startsWith(LOCAL_PENDING_ID_PREFIX)) return false
-        val ctx = lightContext ?: return false
-        val matrixRoomId = RoomId(roomId)
-        val te = resolvedTimelineEvent(c, matrixRoomId, eventId)
-        val content = when (val raw = resolvedContentOf(te)) {
-            is RoomMessageEventContent.FileBased.Image -> raw
-            is RoomMessageEventContent.FileBased.File ->
-                if (raw.info?.mimeType?.startsWith("image/", ignoreCase = true) == true) raw else null
-            else -> null
-        } ?: return false
-        val (file, url) = mediaSourceOf(content) ?: return false
-        val bytes = fetchMedia(
-            c, file, url,
-            saveToCache = true,
-            logLabel = "saveMessageImage",
-            eventId = eventId,
-            floe = floeOf(te),
-        )?.takeIf { it.isNotEmpty() } ?: return false
+    private fun SealedLightContext.displayMediaDir() =
+        java.io.File(filesDir, DISPLAY_MEDIA_DIR)
 
-        // Save-to-gallery needs MediaStore (ContentResolver) — no tool-accessible
-        // equivalent upstream (LightFileShare is a share dir, not the gallery).
-        // The action stays but reports failure until an upstream wrap exists.
-        return false
+    /** Room/event ids are not filename-safe — hash them. */
+    private fun displayCacheName(cacheKey: String): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(cacheKey.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
+    /** Oldest-first prune once the display cache passes its cap. */
+    private fun pruneDisplayMedia(ctx: SealedLightContext) {
+        val files = ctx.displayMediaDir().listFiles() ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= DISPLAY_MEDIA_MAX_BYTES) return
+        for (file in files.sortedBy { it.lastModified() }) {
+            if (total <= DISPLAY_MEDIA_MAX_BYTES) break
+            total -= file.length()
+            runCatching { file.delete() }
+        }
     }
 
-    /** Whether the active network connection is cellular (mobile data). */
     /** Whether the active network connection is cellular (mobile data). Delta
      *  vs the old raw-ConnectivityManager check: LightConnectivity exposes
      *  isWifi/isMetered, so cellular ≈ connected non-Wi-Fi (a metered

@@ -60,6 +60,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.IntOffset
 import com.thelightphone.lp3Keyboard.ui.LayoutOptions
+import com.thelightphone.lp3Keyboard.ui.layout.EnShared
 import com.thelightphone.lp3Keyboard.ui.viewmodel.EnQwertyLp3KeyboardViewModel
 import com.thelightphone.lp3Keyboard.ui.viewmodel.Lp3KeyboardViewModel
 import com.thelightphone.lp3Keyboard.ui.viewmodel.TextFieldKeyboardCallback
@@ -270,6 +271,14 @@ class ComposerScreen(
             )
         }
         capsTarget.value = keyboardViewModel
+        // The 123 (and symbols) pad draws its own hide-keyboard chevron in the
+        // reserved bottom row; CLEAR steps aside so the chevron takes that
+        // spot.
+        val keyboardLayout by keyboardViewModel.layoutFlow.collectAsState()
+        val keyboardShowsChevron = keyboardLayout is EnShared.NumberLayout ||
+            keyboardLayout is EnShared.SymbolsLayout
+        // The keyboard's reserved bottom-bar row (shared by CLEAR below).
+        val keyboardBottomRow = 5f.gridUnitsAsDp()
         // The callback updates caps as the user types; this covers the initial
         // text and cursor moves by touching the text, which don't go through
         // the callback.
@@ -424,7 +433,7 @@ class ComposerScreen(
                     // the screen edge like the LP3 bottom bar.
                     LightEmbeddedLp3Keyboard(
                         viewModel = keyboardViewModel,
-                        additionalBottomHeight = 5f.gridUnitsAsDp(),
+                        additionalBottomHeight = keyboardBottomRow,
                     )
                 }
                 // Half-panel COPY/PASTE over the keyboard zone; the composer
@@ -468,31 +477,30 @@ class ComposerScreen(
                             .padding(start = 1f.gridUnitsAsDp(), bottom = 1f.gridUnitsAsDp()),
                     )
                 }
-                // Clear-draft X, bottom-right corner of the screen, in the
-                // keyboard's reserved bottom-bar row. Always visible while the
-                // composer is open; with an empty draft it's a harmless no-op.
-                // Hidden while the COPY/PASTE panel — or the COPY confirmation
-                // — is up: the X painted over both (feedback 2026-09-12).
-                if (!showActions && !copyFlash) {
+                // CLEAR, centered in the keyboard's reserved bottom-bar row
+                // (was a bottom-right X — feedback 2026-12-13). Hidden while
+                // the COPY/PASTE panel, the COPY confirmation, or the 123
+                // pad's own hide-chevron is in that spot.
+                if (!showActions && !copyFlash && !keyboardShowsChevron) {
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            // Keeps the X above the keyboard when the system
+                            .align(Alignment.BottomCenter)
+                            // Keeps CLEAR above the keyboard when the system
                             // IME is in use (no-op with the embedded keyboard).
                             .imePadding()
-                            .padding(end = 1f.gridUnitsAsDp(), bottom = 1f.gridUnitsAsDp())
+                            // Fill the keyboard's reserved bottom row (the
+                            // same 5 gu height the wrapper reserves) and
+                            // center CLEAR in it vertically.
+                            .height(keyboardBottomRow)
                             .lightClickable {
                                 textState.edit { replace(0, length, "") }
                             }
-                            .padding(horizontal = 1f.gridUnitsAsDp()),
+                            .padding(horizontal = 2f.gridUnitsAsDp()),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        LightIcon(
-                            icon = LightIcons.CLOSE,
-                            // Same size as the bottom-row icons (2 gu — the
-                            // SDK's bar-button icon size; feedback 2026-08-21:
-                            // was 1.5f).
-                            size = 2f,
-                            contentDescription = "Clear draft",
+                        LightText(
+                            text = "CLEAR",
+                            variant = LightTextVariant.Button,
                         )
                     }
                 }

@@ -6,6 +6,7 @@ import android.text.format.DateUtils
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -35,6 +37,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -46,6 +49,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.fenleon.chats.ChatClient
@@ -1629,6 +1633,7 @@ class ThreadScreen(
                                             // the timestamp).
                                             showSender = !room.isDirect && row.showTime,
                                             showTime = row.showTime,
+                                            photos = row.photos,
                                             statusTag = statusTag
                                                 ?.takeIf { row.message.id == it.first && room.isDirect }
                                                 // Show read status only gates "seen" —
@@ -1642,14 +1647,21 @@ class ThreadScreen(
                                             onResendAsNew = viewModel::resendAsNew,
                                             onToggleLike = viewModel::toggleLike,
                                             onOpenContext = { contextMessage = it },
-                                            onOpenImage = { bytes ->
+                                            onOpenPhotos = { batch, index ->
+                                                // A batch opens as one vertical strip
+                                                // at the tapped thumbnail; a single
+                                                // image is a one-page strip.
                                                 navigateTo(screenFactory = {
                                                     FullscreenImageScreen(
-                                                        it, room.id, row.message.id, bytes,
-                                                        // Videos: the viewer shows the still
-                                                        // thumbnail (no playback, no SAVE —
-                                                        // it would save the thumbnail frame).
-                                                        video = row.message.contentType == "video",
+                                                        it, room.id,
+                                                        pages = batch.map { photo ->
+                                                            PhotoViewerPage(
+                                                                eventId = photo.id,
+                                                                bytes = media.caches.media[photo.id],
+                                                                video = photo.contentType == "video",
+                                                            )
+                                                        },
+                                                        startIndex = index,
                                                     )
                                                 })
                                             },
@@ -1779,6 +1791,9 @@ class ThreadScreen(
                     onDismiss = { unsendConfirm = null },
                 )
             }
+            // COPY confirmation: the fullscreen "copy" flash (was wired to
+            // the state but never mounted here, so the feed showed nothing).
+            CopyFlashOverlay(visible = copyFlash, onDismiss = { copyFlash = false })
 
         }
 
@@ -1978,9 +1993,11 @@ private fun TypingIndicatorBar(text: String) {
  *  carry a timestamp. The timestamp itself carries the day tag
  *  ("Yesterday", weekday, "Aug 12") when the message isn't from today
  */
-private data class ThreadRow(
+internal data class ThreadRow(
     val message: ChatsMethods.GetMessages.Message,
     val showTime: Boolean,
+    /** Non-empty only for a collapsed multi-photo batch (oldest-first). */
+    val photos: List<ChatsMethods.GetMessages.Message> = emptyList(),
 ) {
     val key: String get() = message.id
 }
@@ -1993,7 +2010,7 @@ private data class ThreadRow(
  * timestamp carries the day tag ("Yesterday", the weekday, or "Aug 12" —
  * never "Today").
  */
-private fun buildThreadRows(messages: List<ChatsMethods.GetMessages.Message>): List<ThreadRow> {
+internal fun buildThreadRows(messages: List<ChatsMethods.GetMessages.Message>): List<ThreadRow> {
     val rows = mutableListOf<ThreadRow>()
     var prevDay: LocalDate? = null
     var prevMessage: ChatsMethods.GetMessages.Message? = null
@@ -2011,11 +2028,50 @@ private fun buildThreadRows(messages: List<ChatsMethods.GetMessages.Message>): L
         prevMessage = message
         prevDay = day
     }
-    return rows.asReversed()
+    // Collapse consecutive same-sender photos into one grid row (2+ = a batch).
+    // The row keeps the batch's first timestamp and the newest message's
+    // metadata (caption/status), with the whole batch for the thumbnails.
+    val collapsed = mutableListOf<ThreadRow>()
+    var i = 0
+    while (i < rows.size) {
+        val first = rows[i]
+        if (first.message.contentType == "image") {
+            var j = i + 1
+            while (
+                j < rows.size &&
+                rows[j].message.contentType == "image" &&
+                rows[j].message.sender == first.message.sender &&
+                rows[j].message.timestampMs > 0 &&
+                rows[j - 1].message.timestampMs > 0 &&
+                rows[j].message.timestampMs - rows[j - 1].message.timestampMs < PHOTO_BATCH_WINDOW_MS
+            ) {
+                j++
+            }
+            if (j - i >= 2) {
+                val batch = rows.subList(i, j)
+                collapsed += ThreadRow(
+                    message = batch.last().message,
+                    showTime = first.showTime,
+                    photos = batch.map { it.message },
+                )
+                i = j
+                continue
+            }
+        }
+        collapsed += first
+        i++
+    }
+    return collapsed.asReversed()
 }
 
 /** Consecutive same-sender messages closer than this share one timestamp. */
 private const val GROUP_WINDOW_MS = 15 * 60 * 1000L
+
+/** Consecutive same-sender photos closer than this form one grid batch.
+ *  Shorter than the timestamp group: multi-select sends sequentially, so a
+ *  batch spreads over seconds to a couple of minutes, while separate
+ *  sends minutes apart stay separate rows. */
+private const val PHOTO_BATCH_WINDOW_MS = 2 * 60 * 1000L
 /** Grace before the "Loading messages…" placeholder shows — a warm-store
  *  serve paints faster than this; showing the text for it is a flash.
  *  Shared with the list's restore-text grace (same window, same rationale). */
@@ -2150,6 +2206,7 @@ private fun MessageRow(
     message: ChatsMethods.GetMessages.Message,
     showSender: Boolean,
     showTime: Boolean,
+    photos: List<ChatsMethods.GetMessages.Message>,
     statusTag: String?,
     media: MediaState,
     voice: VoiceState,
@@ -2158,7 +2215,7 @@ private fun MessageRow(
     onResendAsNew: (ChatsMethods.GetMessages.Message) -> Unit,
     onToggleLike: (ChatsMethods.GetMessages.Message) -> Unit,
     onOpenContext: (ChatsMethods.GetMessages.Message) -> Unit,
-    onOpenImage: (ByteArray) -> Unit,
+    onOpenPhotos: (List<ChatsMethods.GetMessages.Message>, Int) -> Unit,
 ) {
     // Features toggles (feedback 2026-09-22): reaction tags/double-tap like,
     // and markdown body rendering.
@@ -2371,8 +2428,8 @@ private fun MessageRow(
             // centred vertically on it, and the lowercase
             // "forwarded" word sits under the whole block — same spot as the
             // other tags. Tight, lowercase, consistent with the other tags.
-            // Media rows open the context window on long-press — received rows always (LIKE/REACT [+ SAVE on
-            // images]), own rows only while the bridge still allows an unsend
+            // Media rows open the context window on long-press — received rows always (LIKE/REACT),
+            // own rows only while the bridge still allows an unsend
             // (canEdit never applies to media; otherwise no panel at all).
             val contextGesture = if (!message.isMine || inFlight || message.canUnsend) {
                 { onOpenContext(message) }
@@ -2382,11 +2439,29 @@ private fun MessageRow(
             } else null
             if (message.contentType == "image") {
                 ForwardedMediaRow(message, caption = message.caption) {
-                    ImageMessageContent(message, media, onOpenImage, contextGesture, imageRetrySend)
+                    if (photos.size > 1) {
+                        PhotoBatchContent(
+                            photos = photos,
+                            media = media,
+                            onOpen = onOpenPhotos,
+                            onOpenContext = onOpenContext,
+                            onRetrySend = onRetrySend,
+                        )
+                    } else {
+                        ImageMessageContent(
+                            message, media,
+                            onOpenImage = { onOpenPhotos(listOf(message), 0) },
+                            contextGesture, imageRetrySend,
+                        )
+                    }
                 }
             } else if (message.contentType == "video") {
                 ForwardedMediaRow(message, caption = message.caption) {
-                    ImageMessageContent(message, media, onOpenImage, contextGesture, imageRetrySend)
+                    ImageMessageContent(
+                        message, media,
+                        onOpenImage = { onOpenPhotos(listOf(message), 0) },
+                        contextGesture, imageRetrySend,
+                    )
                 }
             } else if (message.contentType == "audio") {
                 ForwardedMediaRow(message, caption = message.caption) {
@@ -2693,7 +2768,7 @@ private fun ForwardedMediaRow(
 private fun ImageMessageContent(
     message: ChatsMethods.GetMessages.Message,
     media: MediaState,
-    onOpenImage: ((ByteArray) -> Unit)?,
+    onOpenImage: (() -> Unit)?,
     onOpenContext: (() -> Unit)?,
     onRetrySend: (() -> Unit)? = null,
 ) {
@@ -2737,12 +2812,15 @@ private fun ImageMessageContent(
     val currentOnOpenContext by rememberUpdatedState(onOpenContext)
     val currentOnRetrySend by rememberUpdatedState(onRetrySend)
     val buzz = rememberHapticBuzz()
-    if (bytes == null || image == null) {
-        // Fallback row text while loading, on media fetch failure, or for a
-        // local pending/failed photo. Locally failed photos resend on tap
-        // instead of swallowing the gesture with a media refetch; non-local
-        // rows with missing bytes still retry fetching media; long-press
-        // opens the context menu (DISCARD on local rows).
+    // Only the decoded bitmap drives the placeholder: a scroll-away can evict
+    // the byte cache while the bitmap cache still holds the image, and keying
+    // on bytes too made the photo flash back to grey and re-decode.
+    if (image == null) {
+        // Placeholder while loading, on media fetch failure, or for a local
+        // pending/failed photo. Locally failed photos resend on tap instead of
+        // swallowing the gesture with a media refetch; non-local rows with
+        // missing bytes still retry fetching media; long-press opens the
+        // context menu (DISCARD on local rows).
         val tapAction = resolveMissingImageTapAction(
             messageId = message.id,
             sendStatus = message.sendStatus,
@@ -2775,11 +2853,21 @@ private fun ImageMessageContent(
         } else {
             Modifier
         }
-        LightText(
-            text = message.body,
-            variant = LightTextVariant.Paragraph,
-            modifier = bodyModifier.padding(top = 1.dp),
-        )
+        if (message.contentType == "image") {
+            // The picker's light/dark grey checker — no "[Photo]" text.
+            PhotoPlaceholder(
+                dark = true,
+                modifier = bodyModifier
+                    .padding(top = 1.dp)
+                    .size(9f.gridUnitsAsDp()),
+            )
+        } else {
+            LightText(
+                text = message.body,
+                variant = LightTextVariant.Paragraph,
+                modifier = bodyModifier.padding(top = 1.dp),
+            )
+        }
         return
     }
     Image(
@@ -2804,7 +2892,10 @@ private fun ImageMessageContent(
             // on finger-down (the Phone tool's half-panel grammar).
             .pointerInput(Unit) {
                 detectTapGestures(
-                    onTap = { currentOnOpenImage?.invoke(bytes) },
+                    onTap = {
+                        buzz()
+                        currentOnOpenImage?.invoke()
+                    },
                     // A long-press consumes the gesture — no viewer open.
                     onLongPress = {
                         buzz()
@@ -2815,8 +2906,7 @@ private fun ImageMessageContent(
     )
     // Video rows carry a "[Video]" tag under the content — same grammar as
     // the caption rows — except flipbook rows (WhatsApp GIFs): they're gifs,
-    // not videos. Tap opens the viewer (the flipbook animates there; no
-    // SAVE — it would save a thumbnail frame).
+    // not videos. Tap opens the viewer (the flipbook animates there).
     if (message.contentType == "video" && decoded?.fromFlipbook != true) {
         LightText(
             text = "[Video]",
@@ -2824,6 +2914,180 @@ private fun ImageMessageContent(
             modifier = Modifier.padding(top = 1.dp),
         )
     }
+}
+
+/**
+ * A multi-photo batch (2+ consecutive same-sender images): square thumbnails
+ * at the photo picker's tile size (screen width / 3).
+ *  2 → side by side;
+ *  3 → the first two, with +1 over the second;
+ *  4 → 2×2;
+ *  5+ → 2×2 with +N over the last cell.
+ * Tapping a tile opens the viewer strip at that photo; long-press opens the
+ * context window for that specific photo.
+ */
+@Composable
+private fun PhotoBatchContent(
+    photos: List<ChatsMethods.GetMessages.Message>,
+    media: MediaState,
+    onOpen: (List<ChatsMethods.GetMessages.Message>, Int) -> Unit,
+    onOpenContext: (ChatsMethods.GetMessages.Message) -> Unit,
+    onRetrySend: (ChatsMethods.GetMessages.Message) -> Unit,
+) {
+    val tile = 9f.gridUnitsAsDp()
+    val gap = 0.5f.gridUnitsAsDp()
+    val shown = if (photos.size == 3) 2 else photos.size.coerceAtMost(4)
+    val extra = photos.size - shown
+    Column(
+        modifier = Modifier.padding(top = 1.dp),
+        verticalArrangement = Arrangement.spacedBy(gap),
+    ) {
+        var index = 0
+        while (index < shown) {
+            val count = minOf(2, shown - index)
+            Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                repeat(count) { step ->
+                    val i = index + step
+                    val photo = photos[i]
+                    val context = if (
+                        !photo.isMine || isLocalMessageId(photo.id) || photo.canUnsend
+                    ) {
+                        { onOpenContext(photo) }
+                    } else {
+                        null
+                    }
+                    PhotoBatchCell(
+                        message = photo,
+                        media = media,
+                        tile = tile,
+                        // The picker's flat-grey checker across the grid.
+                        darkTile = ((i / 2) + (i % 2)) % 2 == 0,
+                        badge = if (extra > 0 && i == shown - 1) extra else null,
+                        onTap = { onOpen(photos, i) },
+                        onRetrySend = { onRetrySend(photo) },
+                        onLongPress = context,
+                    )
+                }
+            }
+            index += count
+        }
+    }
+}
+
+/** One square tile of a [PhotoBatchContent] grid. */
+@Composable
+private fun PhotoBatchCell(
+    message: ChatsMethods.GetMessages.Message,
+    media: MediaState,
+    tile: Dp,
+    /** Solid dark grey when true, light grey otherwise (the picker's grid). */
+    darkTile: Boolean,
+    /** "+N" overlay in the bottom corner; null = no overlay. */
+    badge: Int?,
+    onTap: () -> Unit,
+    onRetrySend: () -> Unit,
+    onLongPress: (() -> Unit)?,
+) {
+    var retry by remember(media.caches, message.id) { mutableStateOf(0) }
+    var loadedBytes by remember(media.caches, message.id) {
+        mutableStateOf(media.caches.media[message.id])
+    }
+    LaunchedEffect(media.caches, message.id, media.allowMobile, retry) {
+        if (loadedBytes == null) loadedBytes = media.load(message.id, media.allowMobile)
+    }
+    val bytes = loadedBytes
+    var decoded by remember(media.caches, message.id) {
+        mutableStateOf(media.caches.bitmaps[message.id])
+    }
+    LaunchedEffect(media.caches, message.id, bytes) {
+        if (bytes != null && decoded == null) {
+            decoded = withContext(Dispatchers.Default) {
+                chatsFlipbook.firstFrame(bytes)
+                    ?: BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        ?.asImageBitmap()?.let { DecodedBitmap(it, false) }
+            }?.also { if (media.caches.isCurrent()) media.caches.bitmaps.put(message.id, it) }
+        }
+    }
+    val bitmap = decoded?.bitmap
+    val tapAction = resolveMissingImageTapAction(
+        messageId = message.id,
+        sendStatus = message.sendStatus,
+        hasBytes = bytes != null,
+    )
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnRetrySend by rememberUpdatedState(onRetrySend)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val buzz = rememberHapticBuzz()
+    Box(
+        modifier = Modifier
+            .size(tile)
+            .pointerInput(message.id, tapAction, bytes != null) {
+                detectTapGestures(
+                    onTap = {
+                        when (tapAction) {
+                            MissingImageTapAction.ResendLocal -> {
+                                buzz()
+                                currentOnRetrySend()
+                            }
+                            MissingImageTapAction.RefetchMedia -> {
+                                buzz()
+                                retry++
+                            }
+                            MissingImageTapAction.None -> {
+                                buzz()
+                                currentOnTap()
+                            }
+                        }
+                    },
+                    onLongPress = {
+                        currentOnLongPress?.let { open ->
+                            buzz()
+                            open()
+                        }
+                    },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = message.body,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            PhotoPlaceholder(dark = darkTile, modifier = Modifier.fillMaxSize())
+        }
+        badge?.let { count ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(3f.gridUnitsAsDp())
+                    // "Black overlay square" (requested) — the theme background
+                    // is black on the LP3; content stays white.
+                    .background(LightThemeTokens.colors.background),
+                contentAlignment = Alignment.Center,
+            ) {
+                LightText(
+                    text = "+$count",
+                    variant = LightTextVariant.Detail,
+                    color = LightThemeTokens.colors.content,
+                )
+            }
+        }
+    }
+}
+
+/** The picker's flat loading grey (#8C8C8C light / #4A4A4A dark) — the feed's
+ *  photo placeholder until the image decodes (no "[Photo]" text). */
+@Composable
+private fun PhotoPlaceholder(dark: Boolean, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier.background(
+            if (dark) Color(0xFF4A4A4A) else Color(0xFF8C8C8C),
+        ),
+    )
 }
 
 /** A voice-note row: a play/pause icon + label, tapped to toggle playback in
