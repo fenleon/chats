@@ -27,7 +27,6 @@ import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightIcon
 import com.thelightphone.sdk.ui.LightText
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -39,18 +38,40 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.IntOffset
+import com.thelightphone.lp3Keyboard.ui.LayoutOptions
+import com.thelightphone.lp3Keyboard.ui.viewmodel.EnQwertyLp3KeyboardViewModel
+import com.thelightphone.lp3Keyboard.ui.viewmodel.Lp3KeyboardViewModel
+import com.thelightphone.lp3Keyboard.ui.viewmodel.TextFieldKeyboardCallback
+import com.thelightphone.sdk.ui.LightBarButton
+import com.thelightphone.sdk.ui.keyboard.LightEmbeddedLp3Keyboard
+import com.thelightphone.sdk.ui.LightTopBar
+import com.thelightphone.sdk.ui.LightTopBarCenter
+import com.thelightphone.sdk.ui.designVerticalPxToDp
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /**
@@ -189,9 +210,9 @@ class ComposerScreen(
         // library (it needs a speech-recognition service, which LightOS doesn't
         // ship) — it does nothing here. Voice notes have their own button on
         // the thread, so hide the dead key instead of showing a
-        // control that can't act. The return key stays —
-        // it inserts a newline rather than sending (submitOnReturn = false):
-        // messages may span lines, and SEND lives in the top bar.
+        // control that can't act. The return key stays — it inserts a newline
+        // rather than sending (messages may span lines, and SEND lives in the
+        // top bar).
         val keyboardOptionsFlow = remember {
             MutableStateFlow(defaultKeyboardOptions().copy(displayVoice = false, displayReturn = true))
         }
@@ -227,6 +248,44 @@ class ComposerScreen(
         // Reply state (title + toptag; the tap on the toptag cancels).
         val replyingTo by viewModel.replyToEventId.collectAsState()
 
+        // The screen is composed from SDK primitives (LightTopBar + BasicText +
+        // LightEmbeddedLp3Keyboard): LightTextInputEditor hardwires submit to
+        // the bottom bar's center slot (light-sdk#318), and moving it to the
+        // top bar's right slot is not possible through its public options. All
+        // parts used here are upstream API — no fork-only parameters.
+        val capsTarget = remember { mutableStateOf<Lp3KeyboardViewModel<*>?>(null) }
+        val keyboardCallback = remember(textState) {
+            TextFieldKeyboardCallback(
+                state = textState,
+                singleLine = false,
+                onHaptic = { buzz() },
+                onCapsModeChange = { caps -> capsTarget.value?.setCapsMode(caps) },
+            )
+        }
+        val keyboardViewModel = remember(keyboardCallback) {
+            EnQwertyLp3KeyboardViewModel<Unit>(
+                keyboardCallback,
+                keyboardOptionsFlow = keyboardOptionsFlow,
+                optionsForLayout = { LayoutOptions(!it.isRootLayout) },
+            )
+        }
+        capsTarget.value = keyboardViewModel
+        // The callback updates caps as the user types; this covers the initial
+        // text and cursor moves by touching the text, which don't go through
+        // the callback.
+        LaunchedEffect(keyboardCallback) {
+            snapshotFlow { textState.selection to textState.text.toString() }
+                .collect { keyboardCallback.updateCapsMode() }
+        }
+
+        var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+        val colors = LightThemeTokens.colors
+        // Notes-size text (the stock editor uses heading; the composer reads
+        // better small and centered).
+        val inputStyle = LightThemeTokens.typography.paragraph
+            .copy(color = colors.content)
+            .scaledForScreenHeight()
+
         LightTheme(colors = themeColors) {
             Box(
                 modifier = Modifier
@@ -247,26 +306,127 @@ class ComposerScreen(
                         )
                     },
             ) {
-                LightTextInputEditor(
-                    // An edit announces itself in the title slot (the room
-                    // name's place); back (below) cancels it. A reply reads
-                    // "Replying To" (feedback 2026-09-09) — the quoted text
-                    // rides on the toptag above the input.
-                    title = when {
-                        editTarget != null -> "Editing Message"
-                        replyingTo != null -> "Replying To"
-                        else -> roomName
-                    },
-                    state = textState,
-                    keyboardOptionsFlow = keyboardOptionsFlow,
-                    onSubmit = { viewModel.send(it, this@ComposerScreen) },
-                    onBack = { goBack() },
-                    modifier = Modifier.background(LightThemeTokens.colors.background),
-                    submitLabel = "Send",
-                    submitIcon = LightIcons.SEND,
-                    singleLine = false,
-                    autoCapitalize = true,
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(LightThemeTokens.colors.background),
+                ) {
+                    LightTopBar(
+                        leftButton = LightBarButton.LightIcon(
+                            icon = LightIcons.BACK,
+                            onClick = { goBack() },
+                        ),
+                        // An edit announces itself in the title slot (the room
+                        // name's place); back cancels it. A reply reads
+                        // "Replying To" (feedback 2026-09-09).
+                        center = LightTopBarCenter.Text(
+                            when {
+                                editTarget != null -> "Editing Message"
+                                replyingTo != null -> "Replying To"
+                                else -> roomName
+                            },
+                        ),
+                        // SEND lives in the top bar's right slot; the keyboard
+                        // keeps the full bottom of the screen.
+                        rightButton = LightBarButton.LightIcon(
+                            icon = LightIcons.SEND,
+                            onClick = { viewModel.send(textState.text, this@ComposerScreen) },
+                            contentDescription = "Send",
+                        ),
+                        modifier = Modifier.padding(bottom = 1f.gridUnitsAsDp()),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = 2f.gridUnitsAsDp()),
+                    ) {
+                        // Vertically centered while the draft fits; once it
+                        // outgrows the panel it scrolls, pinned to the newest
+                        // line while typing (same scroll behavior as the dev
+                        // notes-style composer).
+                        val scrollState = rememberScrollState()
+                        LaunchedEffect(Unit) {
+                            snapshotFlow { scrollState.maxValue }
+                                .distinctUntilChanged()
+                                .collect { max -> if (max > 0) scrollState.scrollTo(max) }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .fillMaxHeight()
+                                .verticalScroll(scrollState),
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            // The draft + cursor live in their own Box so tap /
+                            // drag-to-place reads text-relative coordinates.
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .pointerInput(Unit) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false)
+                                            textLayout?.let { layout ->
+                                                textState.edit {
+                                                    selection =
+                                                        TextRange(layout.getOffsetForPosition(down.position))
+                                                }
+                                            }
+                                            drag(down.id) { change ->
+                                                val delta = change.position - change.previousPosition
+                                                // Only mostly-horizontal drags move
+                                                // the cursor; vertical drags stay
+                                                // free for future scrolling.
+                                                if (abs(delta.y) <= abs(delta.x)) {
+                                                    textLayout?.let { layout ->
+                                                        textState.edit {
+                                                            selection = TextRange(
+                                                                layout.getOffsetForPosition(change.position),
+                                                            )
+                                                        }
+                                                    }
+                                                    change.consume()
+                                                }
+                                            }
+                                        }
+                                    },
+                            ) {
+                                BasicText(
+                                    text = textState.text.toString(),
+                                    style = inputStyle,
+                                    onTextLayout = { textLayout = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                textLayout?.let { layout ->
+                                    val cursorPos = textState.selection.min
+                                        .coerceIn(0, layout.layoutInput.text.length)
+                                    val rect = layout.getCursorRect(cursorPos)
+                                    Box(
+                                        modifier = Modifier
+                                            .offset { IntOffset(rect.left.toInt(), rect.top.toInt()) }
+                                            .width(2.dp)
+                                            .height(with(LocalDensity.current) { rect.height.toDp() })
+                                            .background(colors.content),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(0.5f.gridUnitsAsDp()))
+                            Spacer(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3f.designVerticalPxToDp())
+                                    .background(colors.content),
+                            )
+                        }
+                    }
+                    // The keyboard's bottom-bar row stays reserved (5 gu) even
+                    // with nothing in it, so the clear-draft X sits just above
+                    // the screen edge like the LP3 bottom bar.
+                    LightEmbeddedLp3Keyboard(
+                        viewModel = keyboardViewModel,
+                        additionalBottomHeight = 5f.gridUnitsAsDp(),
+                    )
+                }
                 // Half-panel COPY/PASTE over the keyboard zone; the composer
                 // text above it stays interactive (cursor moves are taps on the
                 // text, and PASTE inserts at the cursor/selection).
@@ -308,21 +468,17 @@ class ComposerScreen(
                             .padding(start = 1f.gridUnitsAsDp(), bottom = 1f.gridUnitsAsDp()),
                     )
                 }
-                // Clear-draft X, bottom-right corner of the screen. The composer keyboard
-                // The bottom-bar row below the
-                // keys, so the X sits in that row at the far right, vertically
-                // centered like a native bottom-bar icon. Always visible
-                // while the composer is open; with an
-                // empty draft it's a harmless no-op. Hidden while the
-                // COPY/PASTE panel — or the COPY confirmation — is up: the X
-                // painted over both (feedback 2026-09-12, both passes).
+                // Clear-draft X, bottom-right corner of the screen, in the
+                // keyboard's reserved bottom-bar row. Always visible while the
+                // composer is open; with an empty draft it's a harmless no-op.
+                // Hidden while the COPY/PASTE panel — or the COPY confirmation
+                // — is up: the X painted over both (feedback 2026-09-12).
                 if (!showActions && !copyFlash) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             // Keeps the X above the keyboard when the system
-                            // IME is in use (no-op with the embedded keyboard —
-                            // the IME never shows, so imePadding is 0).
+                            // IME is in use (no-op with the embedded keyboard).
                             .imePadding()
                             .padding(end = 1f.gridUnitsAsDp(), bottom = 1f.gridUnitsAsDp())
                             .lightClickable {
@@ -343,6 +499,7 @@ class ComposerScreen(
             }
         }
     }
+
 }
 
 /**

@@ -144,6 +144,9 @@ internal fun ThreadScrollBar(
     maxContentScrollOffsetPx: Float,
     onScrollTo: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    /** Fires while a finger is on the bar (drag or track tap), so a caller
+     *  that hides the bar when idle can keep it up for a quicker drag. */
+    onTouching: ((Boolean) -> Unit)? = null,
 ) {
     val barColor = LightThemeTokens.colors.content
     val density = LocalDensity.current
@@ -170,6 +173,7 @@ internal fun ThreadScrollBar(
         val thumbHeightDp = with(density) { geometry.thumbHeightPx.toDp() }
         val currentOnScrollTo by rememberUpdatedState(onScrollTo)
         val currentGeometry by rememberUpdatedState(geometry)
+        val currentOnTouching by rememberUpdatedState(onTouching)
 
         fun handleTrackTap(xPx: Float, yPx: Float) {
             val geometry = currentGeometry
@@ -194,19 +198,33 @@ internal fun ThreadScrollBar(
                         val dragStartThumbOffsetPx = startGeometry.thumbOffsetPx
                         var dragAmountPx = 0f
 
-                        drag(down.id) { change ->
-                            change.consume()
-                            val geometry = currentGeometry
+                        currentOnTouching?.invoke(true)
+                        try {
+                            drag(down.id) { change ->
+                                change.consume()
+                                val geometry = currentGeometry
 
-                            dragAmountPx += change.position.y - change.previousPosition.y
-                            val newThumbTop = (dragStartThumbOffsetPx + dragAmountPx)
-                                .coerceIn(0f, geometry.maxThumbOffsetPx)
-                            currentOnScrollTo(geometry.contentScrollOffsetToPlaceThumbTopAt(newThumbTop))
+                                dragAmountPx += change.position.y - change.previousPosition.y
+                                val newThumbTop = (dragStartThumbOffsetPx + dragAmountPx)
+                                    .coerceIn(0f, geometry.maxThumbOffsetPx)
+                                currentOnScrollTo(geometry.contentScrollOffsetToPlaceThumbTopAt(newThumbTop))
+                            }
+                        } finally {
+                            currentOnTouching?.invoke(false)
                         }
                     }
                 }
                 .pointerInput(Unit) {
-                    detectTapGestures { offset ->
+                    detectTapGestures(
+                        onPress = {
+                            currentOnTouching?.invoke(true)
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                currentOnTouching?.invoke(false)
+                            }
+                        },
+                    ) { offset ->
                         handleTrackTap(offset.x, offset.y)
                     }
                 },
