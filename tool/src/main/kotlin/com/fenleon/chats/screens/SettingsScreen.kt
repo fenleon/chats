@@ -182,7 +182,7 @@ class SettingsScreen(sealedActivity: SealedLightActivity) :
 }
 
 /**
- * "Sync messages every" picker — the Networks panel's grammar: every row
+ * "Background sync" picker — the Networks panel's grammar: every row
  * full color at Heading, the active one underlined, the choice pops back.
  */
 class MessageCheckScreen(
@@ -206,7 +206,7 @@ class MessageCheckScreen(
                         onClick = { goBack() },
                         contentDescription = "Back to messages",
                     ),
-                    center = LightTopBarCenter.Text("Sync messages every"),
+                    center = LightTopBarCenter.Text("Background sync"),
                 )
                 LightScrollView {
                     MessageCheckInterval.entries.forEach { interval ->

@@ -46,7 +46,7 @@ private const val ALERT_TITLE = "Messages"
 
 const val CHECK_JOB_KEY = "check-messages"
 
-/** "Sync messages every": how often the background job looks for new messages. */
+/** "Background sync": how often the background job looks for new messages. */
 enum class MessageCheckInterval(val minutes: Int, val label: String) {
     // Declaration order is the picker's row order: Off first.
     Off(0, "Off"),

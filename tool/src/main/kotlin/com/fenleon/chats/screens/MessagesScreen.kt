@@ -48,7 +48,7 @@ import kotlinx.coroutines.launch
 
 /**
  * The Messages panel (Settings → Messages): sync status, Manual Sync Now,
- * and the background "Sync messages every" check. Moved out of the Account
+ * and the "Background sync" check. Moved out of the Account
  * panel (LP3 feedback 2026-12-13); history-recovery status lives on Account
  * (LP3 feedback 2026-12-14).
  */
@@ -103,7 +103,7 @@ class MessagesViewModel : LightViewModel<Unit>() {
         }
     }
 
-    /** "Sync messages every" (the background alert check). */
+    /** "Background sync" (the background alert check). */
     val checkInterval = MessageCheckSetting.interval
 
     fun loadCheckInterval(lightContext: SealedLightContext) = MessageCheckSetting.load(lightContext)
@@ -171,7 +171,7 @@ class MessagesScreen(sealedActivity: SealedLightActivity) :
                                 LightText(text = "Manual Sync Now", variant = LightTextVariant.Heading)
                             }
                             SettingsRow(
-                                label = "Sync messages every",
+                                label = "Background sync",
                                 value = checkInterval.label,
                                 onClick = {
                                     navigateTo(
