@@ -57,9 +57,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * The account panel: login setup, account status, and device verification —
- * moved out of Settings. Sync/recovery status lives in the separate Messages
- * panel. Reachable from Settings → Account.
+ * The account panel: login setup, account status, device verification, and
+ * history-recovery status — moved out of Settings. Message sync status lives
+ * in the separate Messages panel. Reachable from Settings → Account.
  */
 class AccountViewModel : LightViewModel<Unit>() {
 
@@ -334,10 +334,11 @@ class AccountScreen(sealedActivity: SealedLightActivity) :
                         modifier = Modifier.padding(top = 0.5f.gridUnitsAsDp()),
                     ) {
                         if (account?.loggedIn == true) {
-                            // Logged in: verification status and Log Out. The
-                            // sync/recovery rows moved to Settings → Messages
-                            // (LP3 feedback 2026-12-13); the login form
-                            // (email/code) would be dead weight here.
+                            // Logged in: verification status, recovery status,
+                            // and Log Out. Message sync status lives in
+                            // Settings → Messages (LP3 feedback 2026-12-13);
+                            // the login form (email/code) would be dead weight
+                            // here.
                             EncryptionRow(
                                 e2ee = e2ee,
                                 settled = e2eeSettled,
@@ -345,6 +346,7 @@ class AccountScreen(sealedActivity: SealedLightActivity) :
                                     verification !in VERIFICATION_TERMINAL_STATES,
                                 onClick = if (e2ee?.verified == true || !e2eeSettled) null else goVerify,
                             )
+                            RecoveryRow(connection = connection)
                             // Log Out as a plain action row (LP3 feedback
                             // 2026-10-09) — it read as a mode switch in the
                             // bottom bar; as a row it sits with the other
@@ -871,6 +873,31 @@ class LogoutConfirmPanel(
  *  process visible). While the verdict hasn't settled (a cold trust store can
  *  lag a poll) it reads "Checking…" and is not tappable, so launch never
  *  claims a false "Verify Device". The old "Encrypted messages" label is gone. */
+/** History-recovery status: "restoring x of y rooms", "restoring messages…",
+ *  "History Restored" once both settled. Not clickable. Moved here from the
+ *  Messages panel (LP3 feedback 2026-12-14). */
+@Composable
+private fun RecoveryRow(connection: ChatsMethods.GetConnectionState.Response?) {
+    Column(
+        modifier = Modifier.padding(horizontal = 2f.gridUnitsAsDp(), vertical = 0.75f.gridUnitsAsDp()),
+    ) {
+        LightText(text = "Recovery status", variant = LightTextVariant.Detail)
+        val value = connection?.let { state ->
+            when {
+                state.restoreScanning && state.restoreRoomsTotal > 0 ->
+                    "restoring ${state.restoreScanned} of ${state.restoreRoomsTotal} rooms"
+                state.restoreHealing -> "restoring messages…"
+                state.restoreCompleted -> "History Restored"
+                else -> "checking…"
+            }
+        } ?: "checking…"
+        OneLineValue(
+            text = value,
+            modifier = Modifier.offset(y = (-3).dp),
+        )
+    }
+}
+
 @Composable
 private fun EncryptionRow(
     e2ee: ChatsMethods.GetE2eeState.Response?,

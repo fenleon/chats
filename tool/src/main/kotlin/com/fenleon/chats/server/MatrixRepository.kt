@@ -201,7 +201,7 @@ import de.connect2x.trixnity.core.unsubscribeOnCompletion
 import de.connect2x.trixnity.crypto.key.decodeRecoveryKey
 import de.connect2x.trixnity.crypto.olm.OlmEncryptionService
 import de.connect2x.trixnity.crypto.olm.OlmEncryptionServiceImpl
-import de.connect2x.trixnity.client.cryptodriver.libolm.libOlm
+import de.connect2x.trixnity.client.cryptodriver.vodozemac.vodozemac
 import de.connect2x.trixnity.utils.nextString
 import de.connect2x.trixnity.utils.ReadTransaction
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -1053,7 +1053,7 @@ object MatrixRepository {
         val loginResult = MatrixClient.create(
             repositoriesModule = RepositoriesModule.room(trixnityDbBuilderViaConfigure(ctx)),
             mediaStoreModule = MediaStoreModule.okio(mediaDir(ctx)),
-            cryptoDriverModule = CryptoDriverModule.libOlm(),
+            cryptoDriverModule = CryptoDriverModule.vodozemac(),
             authProviderData = authProviderData,
             configuration = clientConfiguration(configName),
         ).onFailure { pendingVerificationPhase = false }.getOrThrow()
@@ -2333,7 +2333,7 @@ object MatrixRepository {
                 MatrixClient.create(
                     repositoriesModule = RepositoriesModule.room(trixnityDbBuilderViaConfigure(ctx)),
                     mediaStoreModule = MediaStoreModule.okio(mediaDir(ctx)),
-                    cryptoDriverModule = CryptoDriverModule.libOlm(),
+                    cryptoDriverModule = CryptoDriverModule.vodozemac(),
                     authProviderData = null, // restore from the store (built-in Account→Authentication migration)
                     configuration = clientConfiguration("chats"),
                 ).getOrThrow()
@@ -6063,7 +6063,7 @@ object MatrixRepository {
                     MatrixClient.create(
                         repositoriesModule = RepositoriesModule.room(trixnityDbBuilderViaConfigure(ctx)),
                         mediaStoreModule = MediaStoreModule.okio(mediaDir(ctx)),
-                        cryptoDriverModule = CryptoDriverModule.libOlm(),
+                        cryptoDriverModule = CryptoDriverModule.vodozemac(),
                         authProviderData = null, // restore from the store
                         configuration = clientConfiguration("chats"),
                     ).getOrThrow()

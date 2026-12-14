@@ -135,8 +135,8 @@ class SettingsScreen(sealedActivity: SealedLightActivity) :
                                 onClick = { navigateTo(screenFactory = { AccountScreen(it) }) },
                             )
                             // Messages panel: sync status, Manual Sync Now,
-                            // recovery status, and the background check
-                            // (moved out of Account, 2026-12-13).
+                            // and the background check (moved out of Account,
+                            // 2026-12-13; recovery status stays on Account).
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()

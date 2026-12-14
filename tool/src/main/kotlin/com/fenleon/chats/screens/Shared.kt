@@ -1,14 +1,22 @@
 package com.fenleon.chats.screens
 
 import com.fenleon.chats.ChatsMethods
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import com.fenleon.chats.server.MatrixRepository
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.thelightphone.sdk.ui.LightText
+import com.thelightphone.sdk.ui.LightThemeTokens
 import com.thelightphone.sdk.ui.LocalHapticsEnabled
 import com.thelightphone.sdk.ui.designVerticalPxToSp
 import kotlinx.coroutines.CoroutineScope
@@ -89,4 +97,24 @@ fun CoroutineScope.toggleAndPersist(
         // "archive did nothing" report; unarchive LP3 2026-09-28).
         launch(NonCancellable) { persist(id, next) }
     }
+}
+
+/** Status value that never wraps: the font steps down from Heading toward
+ * Fine until the text fits one line. */
+@Composable
+fun OneLineValue(text: String, modifier: Modifier = Modifier) {
+    val typography = LightThemeTokens.typography
+    val scale = LocalConfiguration.current.screenHeightDp.toFloat() / 600f
+    fun scaled(style: TextStyle) = style.copy(fontSize = (style.fontSize.value * scale).sp)
+    Text(
+        text = text,
+        modifier = modifier,
+        color = LightThemeTokens.colors.content,
+        style = scaled(typography.heading),
+        maxLines = 1,
+        autoSize = TextAutoSize.StepBased(
+            scaled(typography.fine).fontSize,
+            scaled(typography.heading).fontSize,
+        ),
+    )
 }

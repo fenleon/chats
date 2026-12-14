@@ -10,17 +10,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.text.TextAutoSize
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import com.fenleon.chats.ChatClient
 import com.fenleon.chats.ChatsMethods
@@ -53,8 +48,9 @@ import kotlinx.coroutines.launch
 
 /**
  * The Messages panel (Settings → Messages): sync status, Manual Sync Now,
- * history-recovery status, and the background "Sync messages every" check.
- * Moved out of the Account panel (LP3 feedback 2026-12-13).
+ * and the background "Sync messages every" check. Moved out of the Account
+ * panel (LP3 feedback 2026-12-13); history-recovery status lives on Account
+ * (LP3 feedback 2026-12-14).
  */
 class MessagesViewModel : LightViewModel<Unit>() {
 
@@ -174,7 +170,6 @@ class MessagesScreen(sealedActivity: SealedLightActivity) :
                             ) {
                                 LightText(text = "Manual Sync Now", variant = LightTextVariant.Heading)
                             }
-                            RecoveryRow(connection = connection)
                             SettingsRow(
                                 label = "Sync messages every",
                                 value = checkInterval.label,
@@ -208,9 +203,10 @@ class MessagesScreen(sealedActivity: SealedLightActivity) :
 }
 
 /** A read-only status row — the "Message sync status" label over the current
- *  status: "last updated X ago" once the round is settled, else the working
- *  word alone ("syncing", "offline"). Not clickable — Manual Sync Now is its
- *  own row below. History recovery is a separate row ([RecoveryRow]). */
+ *  status: "last updated X ago" once the round is settled, "recovering message
+ *  history" while the history restore/backfill is still running, else the
+ *  working word alone ("syncing", "offline"). Not clickable — Manual Sync Now
+ *  is its own row below. */
 @Composable
 private fun SyncStatusRow(
     connection: ChatsMethods.GetConnectionState.Response?,
@@ -227,75 +223,31 @@ private fun SyncStatusRow(
                 state.roomsProjected >= state.roomsJoined
             state.state == "syncing" && storeCaughtUp && backfillSettled
         } == true
-        val value = if (syncedSettled) {
-            delivery?.lastSuccessfulRoundAtMs
-                ?.takeIf { it > 0 }
-                ?.let {
-                    val age = SyncHealth.ago(System.currentTimeMillis() - it)
-                    if (age == "just now") "last updated $age" else "last updated $age ago"
-                }
-                ?: "never synced"
+        val value = if (connection == null) {
+            "…"
         } else {
-            connection?.let { state ->
-                val backfillRunning = state.backfillRoomsTotal > 0 &&
-                    state.backfillRoomsDone < state.backfillRoomsTotal
-                when {
-                    backfillRunning ->
-                        "syncing messages… ${state.backfillRoomsDone} of ${state.backfillRoomsTotal}"
-                    state.state == "offline" -> "offline"
-                    // Trixnity reports INITIAL_SYNC (mapped to "connecting") for
-                    // the WHOLE first sync round — say syncing once rooms landed.
-                    state.state == "connecting" && state.roomsTotal > 0 -> "syncing"
-                    state.state == "connecting" -> "connecting"
-                    state.state == "syncing" -> "syncing"
-                    else -> state.state
-                }
-            } ?: "…"
-        }
-        OneLineValue(
-            text = value,
-            modifier = Modifier.offset(y = (-3).dp),
-        )
-    }
-}
-
-/** Status value that never wraps: the font steps down from Heading toward
- *  Fine until the text fits one line. */
-@Composable
-private fun OneLineValue(text: String, modifier: Modifier = Modifier) {
-    val typography = LightThemeTokens.typography
-    val scale = LocalConfiguration.current.screenHeightDp.toFloat() / 600f
-    fun scaled(style: TextStyle) = style.copy(fontSize = (style.fontSize.value * scale).sp)
-    Text(
-        text = text,
-        modifier = modifier,
-        color = LightThemeTokens.colors.content,
-        style = scaled(typography.heading),
-        maxLines = 1,
-        autoSize = TextAutoSize.StepBased(
-            scaled(typography.fine).fontSize,
-            scaled(typography.heading).fontSize,
-        ),
-    )
-}
-
-/** History-recovery status: "restoring x of y rooms", "restoring messages…",
- *  "History Restored" once both settled. Not clickable. */
-@Composable
-private fun RecoveryRow(connection: ChatsMethods.GetConnectionState.Response?) {
-    Column(
-        modifier = Modifier.padding(horizontal = 2f.gridUnitsAsDp(), vertical = 0.75f.gridUnitsAsDp()),
-    ) {
-        LightText(text = "Recovery status", variant = LightTextVariant.Detail)
-        val value = connection?.let { state ->
+            val state = connection
+            val historyRecovering = state.restoreScanning || state.restoreHealing ||
+                (state.backfillRoomsTotal > 0 &&
+                    state.backfillRoomsDone < state.backfillRoomsTotal)
             when {
-                state.restoreScanning && state.restoreRoomsTotal > 0 ->
-                    "restoring ${state.restoreScanned} of ${state.restoreRoomsTotal} rooms"
-                state.restoreHealing -> "restoring messages…"
-                state.restoreCompleted -> "History Restored"
-                else -> "checking…"
+                historyRecovering -> "recovering message history"
+                syncedSettled -> delivery?.lastSuccessfulRoundAtMs
+                    ?.takeIf { it > 0 }
+                    ?.let {
+                        val age = SyncHealth.ago(System.currentTimeMillis() - it)
+                        if (age == "just now") "last updated $age" else "last updated $age ago"
+                    }
+                    ?: "never synced"
+                state.state == "offline" -> "offline"
+                // Trixnity reports INITIAL_SYNC (mapped to "connecting") for
+                // the WHOLE first sync round — say syncing once rooms landed.
+                state.state == "connecting" && state.roomsTotal > 0 -> "syncing"
+                state.state == "connecting" -> "connecting"
+                state.state == "syncing" -> "syncing"
+                else -> state.state
             }
-        } ?: "checking…"
+        }
         OneLineValue(
             text = value,
             modifier = Modifier.offset(y = (-3).dp),

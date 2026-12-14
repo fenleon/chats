@@ -2,17 +2,10 @@ val chatsR8Rules = File(buildDir, "chats-r8.pro").apply {
     parentFile.mkdirs()
     writeText(
         """
-        # JNA — Trixnity's olm crypto wrapper loads libjnidispatch through JNA,
-        # which is reflection/JNI-heavy (field IDs looked up by name). R8 must
-        # not obfuscate or strip it, or E2EE login fails with:
-        #   UnsatisfiedLinkError: Can't obtain peer field ID for class com.sun.jna.Pointer
-        -keep class com.sun.jna.** { *; }
-        -dontwarn com.sun.jna.**
-
-        # Trixnity loads its olm crypto backend reflectively (optional engine) —
-        # without a keep, R8 strips it and session restore dies with:
-        #   NoClassDefFoundError: ...OlmLibraryWrapper (obfuscated as J5.d)
-        -keep class de.connect2x.trixnity.libolm.** { *; }
+        # Trixnity's vodozemac crypto driver binds JNI methods through native
+        # static methods named after the libvodozemac.so C symbols (AGP's
+        # default keep rule preserves class/method names for native methods).
+        # No JNA / libolm keeps needed: the vodozemac driver has no JNA graph.
 
         # Optional AndroidX window extensions (may be absent on some devices)
         # and APIs not on the compile classpath.
@@ -85,7 +78,7 @@ android {
             isShrinkResources = true    // drop unused resources
             signingConfig = signingConfigs.getByName("lightsdkDev")
             // R8 keeps ported from the former :server library's
-            // consumerProguardFiles (JNA / Trixnity libolm). Generated into
+            // consumerProguardFiles (Trixnity crypto / optional deps). Generated into
             // build/ rather than checked in as a .pro file: the Tool Library
             // builder extracts only build.gradle.kts + lighttool.toml +
             // src/main/{kotlin,java,res,assets} — a .pro at the tool root
@@ -150,7 +143,10 @@ dependencies {
     implementation("de.connect2x.trixnity:trixnity-client:5.8.0")
     implementation("de.connect2x.trixnity:trixnity-client-repository-room:5.8.0")
     implementation("de.connect2x.trixnity:trixnity-client-media-okio:5.8.0")
-    implementation("de.connect2x.trixnity:trixnity-client-cryptodriver-libolm:5.8.0") // libOlm driver — same pickle format as v4
+    // Vodozemac crypto driver: Kotlin/JNI, no JNA/libolm natives; migrates
+    // existing libolm pickles automatically (light-sdk#348 / PR #347).
+    implementation("de.connect2x.trixnity:trixnity-client-cryptodriver-vodozemac:5.8.0")
+    implementation("de.connect2x.trixnity:trixnity-vodozemac-binaries-android:5.8.0")
     implementation(libs.ktor.client.okhttp)
     // Room runtime for Trixnity's TrixnityRoomDatabase (session + event store).
     implementation(libs.androidx.room.runtime)
