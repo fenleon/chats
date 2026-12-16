@@ -2,10 +2,12 @@ val chatsR8Rules = File(buildDir, "chats-r8.pro").apply {
     parentFile.mkdirs()
     writeText(
         """
-        # Trixnity's vodozemac crypto driver binds JNI methods through native
-        # static methods named after the libvodozemac.so C symbols (AGP's
-        # default keep rule preserves class/method names for native methods).
-        # No JNA / libolm keeps needed: the vodozemac driver has no JNA graph.
+        # libvodozemac.so's JNI_OnLoad FindClass()es these bindings classes by
+        # name and RegisterNatives() their methods. This module passes only this
+        # file (no default proguard-android keep rules), so without an explicit
+        # keep R8 renames them and every crypto init dies with:
+        #   JNI_ERR returned from JNI_OnLoad in .../libvodozemac.so
+        -keep class de.connect2x.trixnity.vodozemac.bindings.** { *; }
 
         # Optional AndroidX window extensions (may be absent on some devices)
         # and APIs not on the compile classpath.
