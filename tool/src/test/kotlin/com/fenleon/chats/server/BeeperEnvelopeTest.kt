@@ -1,5 +1,6 @@
 package com.fenleon.chats.server
 
+import de.connect2x.trixnity.core.model.events.m.RelatesTo
 import de.connect2x.trixnity.core.model.events.m.room.RoomMessageEventContent
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -41,6 +42,19 @@ class BeeperEnvelopeTest {
         {"status":"SUCCESS","delivered_to_users":["@whatsapp_123:example.org"],"reason":"ok"}
     """.trimIndent()
 
+    /** A Beeper FLOE photo caption edit: m.replace envelope wrapping the new image. */
+    private val floeImageEdit = """
+        {"body":"I'm so mad",
+         "file":{"floe_header":"AAAAABAAAAAAIBEA","floe_key":"igAFh5gtEMIC","url":"mxc://example.org/photo","v":"com.beeper.floe.v1"},
+         "filename":"image.jpg",
+         "m.new_content":{"body":"I'm so mad",
+           "file":{"floe_header":"AAAAABAAAAAAIBEA","floe_key":"igAFh5gtEMIC","url":"mxc://example.org/photo","v":"com.beeper.floe.v1"},
+           "filename":"image.jpg","info":{"mimetype":"image/jpeg"},"msgtype":"m.image",
+           "m.relates_to":{"event_id":"${'$'}target","rel_type":"m.replace"}},
+         "m.relates_to":{"event_id":"${'$'}target","rel_type":"m.replace"},
+         "msgtype":"m.image"}
+    """.trimIndent()
+
     @Test
     fun `floe audio classifies as a voice note with its duration`() {
         val message = assertNotNull(BeeperEnvelope.messageOf(raw(floeAudio))) as RoomMessageEventContent.FileBased.Audio
@@ -73,5 +87,15 @@ class BeeperEnvelopeTest {
     fun `a real delivery status is not a message`() {
         assertNull(BeeperEnvelope.messageOf(raw(deliveryStatus)))
         assertNull(BeeperEnvelope.floeOf(raw(deliveryStatus)))
+    }
+
+    @Test
+    fun `floe media edit keeps its m_replace relation`() {
+        val message = assertNotNull(BeeperEnvelope.messageOf(raw(floeImageEdit)))
+        val replace = message.relatesTo as? RelatesTo.Replace
+        assertNotNull(replace)
+        assertEquals("\$target", replace.eventId.full)
+        assertEquals("mxc://example.org/photo", (message as RoomMessageEventContent.FileBased).url)
+        assertNotNull(BeeperEnvelope.floeOf(raw(floeImageEdit)))
     }
 }

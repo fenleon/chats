@@ -2825,11 +2825,10 @@ private fun ImageMessageContent(
 ) {
     // The toggle is part of the key: flipping "Mobile data downloads" (or
     // moving off cellular) re-attempts rows that were skipped as Wi-Fi-only.
-    var retry by remember(media.caches, message.id) { mutableStateOf(0) }
     var loadedBytes by remember(media.caches, message.id) {
         mutableStateOf(media.caches.media[message.id])
     }
-    LaunchedEffect(media.caches, message.id, media.allowMobile, retry) {
+    LaunchedEffect(media.caches, message.id, media.allowMobile) {
         if (loadedBytes == null) loadedBytes = media.load(message.id, media.allowMobile)
     }
     val bytes = loadedBytes
@@ -2887,8 +2886,12 @@ private fun ImageMessageContent(
                                 currentOnRetrySend?.invoke()
                             }
                             MissingImageTapAction.RefetchMedia -> {
+                                // Open the viewer straight away; it fetches the
+                                // bytes itself and shows "loading" meanwhile (LP3
+                                // feedback 2026-12-16: an unloaded photo could
+                                // not be opened from the feed).
                                 buzz()
-                                retry++
+                                currentOnOpenImage?.invoke()
                             }
                             MissingImageTapAction.None -> Unit
                         }
@@ -3039,11 +3042,10 @@ private fun PhotoBatchCell(
     onRetrySend: () -> Unit,
     onLongPress: (() -> Unit)?,
 ) {
-    var retry by remember(media.caches, message.id) { mutableStateOf(0) }
     var loadedBytes by remember(media.caches, message.id) {
         mutableStateOf(media.caches.media[message.id])
     }
-    LaunchedEffect(media.caches, message.id, media.allowMobile, retry) {
+    LaunchedEffect(media.caches, message.id, media.allowMobile) {
         if (loadedBytes == null) loadedBytes = media.load(message.id, media.allowMobile)
     }
     val bytes = loadedBytes
@@ -3081,8 +3083,10 @@ private fun PhotoBatchCell(
                                 currentOnRetrySend()
                             }
                             MissingImageTapAction.RefetchMedia -> {
+                                // Open the viewer; it fetches the bytes and
+                                // shows "loading" until they land.
                                 buzz()
-                                retry++
+                                currentOnTap()
                             }
                             MissingImageTapAction.None -> {
                                 buzz()

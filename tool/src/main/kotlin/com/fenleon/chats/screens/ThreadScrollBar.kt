@@ -43,24 +43,21 @@ private const val MIN_THUMB_FRACTION = 0.1f
 private const val MAX_THUMB_FRACTION = 0.85f
 
 /** Accumulates the heights of every distinct laid-out item so the row-height
- *  average converges to the true mean. The visible-only snapshot is a biased
- *  sample — a too-short estimate made the thumb pin at the top of long
- *  threads and never reflect older pages loading in. */
+ *  average converges to the true mean. Keyed by the item key, not its index:
+ *  new messages shift every index in the reverseLayout list, and index-keyed
+ *  samples mixed rows from different positions into a stale, inflated mean
+ *  (LP3 feedback 2026-12-16: the bar thought the thread was longer than it
+ *  was). Sizes are updated in place when an item's height changes (media
+ *  loads). */
 internal class HeightSampler {
-    private val seen = HashSet<Int>()
-    private var sum = 0.0
-    private var count = 0
+    private val heights = HashMap<Any, Int>()
 
     fun sample(items: List<androidx.compose.foundation.lazy.LazyListItemInfo>) {
-        for (item in items) {
-            if (seen.add(item.index)) {
-                sum += item.size
-                count++
-            }
-        }
+        for (item in items) heights[item.key] = item.size
     }
 
-    val avg: Float get() = if (count == 0) 0f else (sum / count).toFloat()
+    val avg: Float
+        get() = if (heights.isEmpty()) 0f else heights.values.average().toFloat()
 }
 
 /** Scroll metrics for a lazy list, estimated from the real layout info
@@ -95,15 +92,26 @@ internal fun LazyListState.threadListMetrics(sampler: HeightSampler): ThreadList
     val avgItemHeightPx = sampler.avg.takeIf { it > 0f }
         ?: (visible.sumOf { it.size } / visible.size.toFloat())
     val totalContentPx = totalItems * avgItemHeightPx
+    // Nothing to scroll at either end: the rows fit the viewport, so no bar
+    // even when the estimate exceeds it.
+    if (!canScrollForward && !canScrollBackward) {
+        return ThreadListMetrics(0f, 0f, avgItemHeightPx)
+    }
     val maxScrollPx = (totalContentPx - viewportHeightPx).coerceAtLeast(0f)
     // Position from the newest end, in items: the lowest visible index (the
     // row at the viewport's bottom edge in reverseLayout). Item `offset` is
     // viewport-relative in this Compose version, so the scroll
     // position comes from the index, converted to px via the sampled average.
     // Index 0 (newest) visible → 0 → thumb at the track bottom; the oldest
-    // end reads ≈ maxScrollPx → thumb at the top.
+    // end reads ≈ maxScrollPx → thumb at the top. Pin to the real ends: at
+    // the oldest loaded row the list cannot scroll further up, so the thumb
+    // must sit at the very top even if the average estimate is off.
     val minIdx = visible.minByOrNull { it.index }?.index ?: 0
-    val scrollPx = (minIdx * avgItemHeightPx).coerceAtMost(maxScrollPx)
+    val scrollPx = when {
+        !canScrollBackward -> 0f
+        !canScrollForward -> maxScrollPx
+        else -> (minIdx * avgItemHeightPx).coerceIn(0f, maxScrollPx)
+    }
     return ThreadListMetrics(scrollPx, maxScrollPx, avgItemHeightPx)
 }
 

@@ -136,11 +136,27 @@ object ThreadRowStore {
                     ensureTable(sq)
                     val nextSeqByRoom = mutableMapOf<String, Int>()
                     for (row in rows) {
-                        val existing = queryFirst(
+                        var existing = queryFirst(
                             sq,
                             "SELECT * FROM ThreadRow WHERE roomId=? AND eventId=?",
                             arrayOf(row.roomId, row.eventId),
                         )
+                        if (existing != null &&
+                            existing.encrypted == 1 &&
+                            existing.kind == RowKind.MESSAGE.wire &&
+                            row.kind != RowKind.MESSAGE.wire
+                        ) {
+                            // An undecrypted edit placeholder that later
+                            // arrives as a real side row: replace the
+                            // placeholder instead of skipping the side
+                            // row (the placeholder would otherwise live
+                            // forever as a duplicate message).
+                            sq.execSQL(
+                                "DELETE FROM ThreadRow WHERE roomId=? AND eventId=?",
+                                arrayOf(row.roomId, row.eventId),
+                            )
+                            existing = null
+                        }
                         if (existing != null) {
                             if (existing.encrypted == 1 && row.encrypted == 0 &&
                                 existing.kind == RowKind.MESSAGE.wire &&
@@ -471,6 +487,27 @@ object ThreadRowStore {
                     arrayOf(roomId, token),
                 )
             }.getOrNull()
+        }
+    }
+
+    /** Message rows that are actually m.replace edit events (legacy
+     *  misclassification — an edit rendered as a second message row; LP3
+     *  feedback 2026-12-16: a Beeper media edit showed a duplicate photo).
+     *  Returns (roomId, eventId) pairs for [MatrixRepository]'s repair. */
+    suspend fun messageRowsWithReplaceRelation(c: MatrixClient): List<Pair<String, String>> {
+        val db = database(c) ?: return emptyList()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                db.openHelper.writableDatabase.query(
+                    "SELECT tr.roomId, tr.eventId FROM ThreadRow tr " +
+                        "JOIN TimelineEventRelation rel ON rel.roomId=tr.roomId " +
+                        "AND rel.eventId=tr.eventId " +
+                        "WHERE tr.kind='message' AND rel.relationType='m.replace'",
+                    emptyArray<String>(),
+                ).use { cur ->
+                    buildList { while (cur.moveToNext()) add(cur.getString(0) to cur.getString(1)) }
+                }
+            }.getOrDefault(emptyList())
         }
     }
 

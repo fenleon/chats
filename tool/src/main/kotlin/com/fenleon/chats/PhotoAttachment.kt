@@ -422,7 +422,8 @@ internal enum class MissingImageTapAction {
     /** Failed local outbox photo: tap retries the outbox send. */
     ResendLocal,
 
-    /** Sent/received photo with missing media bytes: tap retries downloading media. */
+    /** Sent/received photo with missing media bytes: tap opens the viewer,
+     *  which fetches the bytes and shows "loading" meanwhile. */
     RefetchMedia,
 
     /** In-flight local photo or bytes already present: no tap action on fallback text. */

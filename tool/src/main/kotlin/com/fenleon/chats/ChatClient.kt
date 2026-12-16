@@ -256,6 +256,7 @@ object ChatClient {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            android.util.Log.w("MatrixRepository", "getMessageMedia: $eventId threw ${e::class.simpleName}: ${e.message}")
             null
         }
 

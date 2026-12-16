@@ -2904,9 +2904,15 @@ object MatrixRepository {
     suspend fun canSendMessage(roomId: String): Boolean {
         val c = client ?: return true
         val matrixRoomId = runCatching { RoomId(roomId) }.getOrNull() ?: return true
-        return withTimeoutOrNull(ROOM_BUDGET_MS) {
-            c.user.canSendEvent(matrixRoomId, RoomMessageEventContent.TextBased.Text::class).first()
-        } ?: true
+        // Trixnity maps the whole m.room.message event type to the
+        // RoomMessageEventContent interface KClass (not a concrete subtype):
+        // passing TextBased.Text::class makes canSendEvent throw, and that
+        // exception used to take the whole message page down with it.
+        return runCatching {
+            withTimeoutOrNull(ROOM_BUDGET_MS) {
+                c.user.canSendEvent(matrixRoomId, RoomMessageEventContent::class).first()
+            }
+        }.getOrNull() ?: true
     }
 
     suspend fun getMessages(
@@ -6969,12 +6975,58 @@ object MatrixRepository {
     ): TimelineEvent? = withTimeoutOrNull(MEDIA_BUDGET_MS) {
         var event: TimelineEvent? = null
         repeat(MEDIA_CONTENT_RETRIES) {
-            event = c.room.getTimelineEvent(matrixRoomId, EventId(eventId)).firstOrNull()
+            // Read the stored row directly: Trixnity's Room.getTimelineEvent
+            // runs m.replace aggregation, which turns a Beeper-wrap FLOE edit
+            // into NoContent (its replacement content can't be parsed by
+            // Trixnity) even though the stored event itself is resolvable.
+            val stored = readStoredTimelineEvents(c, matrixRoomId, listOf(eventId))
+                .firstOrNull()?.event
+            event = stored?.let { mediaEditEvent(c, matrixRoomId, it) }
             if (event?.content?.getOrNull() != null) return@withTimeoutOrNull event
             onStillEncrypted(event)
             delay(MEDIA_CONTENT_RETRY_DELAY_MS)
         }
         event
+    }
+
+    /** Applies the newest m.replace edit that rewrites this event's media
+     *  (Beeper's FLOE full-size re-upload, e.g. a disappearing-chat photo edit)
+     *  so the fetch uses the edited attachment rather than the original. */
+    private suspend fun mediaEditEvent(
+        c: MatrixClient,
+        matrixRoomId: RoomId,
+        base: TimelineEvent,
+    ): TimelineEvent {
+        val editIds = replaceEventIds(c, matrixRoomId, base.event.id.full)
+        if (editIds.isEmpty()) return base
+        return readStoredTimelineEvents(c, matrixRoomId, editIds)
+            .map { it.event }
+            .sortedByDescending { it.event.originTimestamp }
+            .firstOrNull { edit ->
+                val content = resolvedContentOf(edit)
+                content is RoomMessageEventContent.FileBased && mediaSourceOf(content) != null
+            } ?: base
+    }
+
+    /** Event ids of the m.replace edits targeting [eventId]. */
+    private suspend fun replaceEventIds(
+        c: MatrixClient,
+        roomId: RoomId,
+        eventId: String,
+    ): List<String> {
+        val db = runCatching { c.di.get<TrixnityRoomDatabase>(TrixnityRoomDatabase::class) }.getOrNull()
+            ?: return emptyList()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                db.openHelper.writableDatabase.query(
+                    "SELECT eventId FROM TimelineEventRelation " +
+                        "WHERE roomId=? AND relatedEventId=? AND relationType='m.replace'",
+                    arrayOf<Any>(roomId.full, eventId),
+                ).use { cur ->
+                    buildList { while (cur.moveToNext()) cur.getString(0)?.let { add(it) } }
+                }
+            }.getOrDefault(emptyList())
+        }
     }
 
     /**
@@ -7036,7 +7088,15 @@ object MatrixRepository {
             is RoomMessageEventContent.FileBased.File ->
                 if (raw.info?.mimeType?.startsWith("image/", ignoreCase = true) == true) raw else null
             else -> null
-        } ?: return null
+        } ?: run {
+            android.util.Log.w(
+                TAG,
+                "getMessageMedia: $eventId unresolved (te=${te != null}, " +
+                    "content=${te?.content?.getOrNull()?.let { it::class.simpleName }}, " +
+                    "err=${te?.content?.exceptionOrNull()})",
+            )
+            return null
+        }
         // Some clients post m.image events with an empty url (a failed upload,
         // or a bot artifact) — those have no media to fetch, ever. Blanking the
         // uri here keeps the fetch branch below from calling
@@ -7064,13 +7124,22 @@ object MatrixRepository {
             android.util.Log.d(TAG, "getMessageMedia: $eventId skipped (mobile data, allow=$allowMobileData)")
             return null
         }
-        val bytes = fetchMedia(
+        val floe = floeOf(te)
+        val fetched = fetchMedia(
             c, file, url,
             saveToCache = true,
             logLabel = "getMessageMedia",
             eventId = eventId,
-            floe = floeOf(te),
-        )?.takeIf { it.isNotEmpty() } ?: return null
+            floe = floe,
+        )
+        if (fetched == null || fetched.isEmpty()) {
+            android.util.Log.w(
+                TAG,
+                "getMessageMedia: $eventId fetch returned empty (file=${file != null}, floe=${floe != null})",
+            )
+            return null
+        }
+        val bytes: ByteArray = fetched
         val mime = content.info?.mimeType?.lowercase()
         val display = when {
             // Videos: WhatsApp GIFs arrive as silent short mp4 loops (mautrix
@@ -7085,7 +7154,13 @@ object MatrixRepository {
             // the animation.
             mime == "image/gif" -> bytes
             else -> compressImage(bytes, DISPLAY_MAX_DIMENSION, DISPLAY_JPEG_QUALITY)
-        } ?: return null
+        } ?: run {
+            android.util.Log.w(
+                TAG,
+                "getMessageMedia: $eventId display decode failed (fetched=${bytes.size}B, mime=$mime)",
+            )
+            return null
+        }
         if (displayFile != null && ctxForMedia != null) {
             runCatching {
                 displayFile.parentFile?.mkdirs()
@@ -10006,6 +10081,11 @@ object MatrixRepository {
         }
         work.scope.launch {
             delay(THREAD_ROW_REPAIR_DELAY_MS)
+            runCatching { repairMisclassifiedEditRows(c) }
+                .onFailure { android.util.Log.w(TAG, "edit-row repair failed: ${it.message}") }
+        }
+        work.scope.launch {
+            delay(THREAD_ROW_REPAIR_DELAY_MS)
             // Sequence the two fresh-login healers (LP3 2026-12-12): running
             // this crawl concurrently with the key-restore crawl starved the
             // restore — 83% of its 87 min was 30 s stalls that ended only when
@@ -10089,6 +10169,29 @@ object MatrixRepository {
             }
         }
         prefs.edit().putBoolean(KEY_MEDIA_EDIT_HEAL_DONE, true).apply()
+    }
+
+    /**
+     * Reclassifies message rows that are actually m.replace edit events (an
+     * edit mis-ingested as a plain message showed as a duplicate row — e.g. a
+     * Beeper FLOE photo edit appearing as a second photo next to its target;
+     * LP3 feedback 2026-12-16). The row is rebuilt through the canonical edit
+     * path ([threadRowsFromRound] → EDIT side row) and folded into its target.
+     * Idempotent: the SQL join finds nothing once repaired.
+     */
+    private suspend fun repairMisclassifiedEditRows(c: MatrixClient) {
+        val pairs = ThreadRowStore.messageRowsWithReplaceRelation(c)
+        if (pairs.isEmpty()) return
+        var repaired = 0
+        for ((roomId, eventIds) in pairs.groupBy({ it.first }, { it.second })) {
+            val sideRows = threadRowsFromRound(c, RoomId(roomId), eventIds)
+                .filter { it.kind == RowKind.EDIT.wire }
+            for (id in eventIds) ThreadRowStore.deleteRow(c, roomId, id)
+            if (sideRows.isNotEmpty()) ThreadRowStore.writeRows(c, sideRows)
+            repaired += eventIds.size
+            bumpMessagePageRevision(roomId)
+        }
+        android.util.Log.i(TAG, "thread-store: repaired $repaired misclassified edit row(s)")
     }
 
     /** Flags history as healed — the Account status may only claim "History
