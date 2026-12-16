@@ -1,5 +1,6 @@
 package com.fenleon.chats.screens
 
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.fenleon.chats.ChatsMethods
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -14,7 +15,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -28,7 +28,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import com.fenleon.chats.ChatClient
 import com.fenleon.chats.R
-import com.thelightphone.lp3Keyboard.ui.KeyboardOptions
 import com.thelightphone.sdk.LightScreen
 import com.thelightphone.sdk.LightViewModel
 import com.thelightphone.sdk.SealedLightActivity
@@ -36,11 +35,9 @@ import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.ui.LightBarButton
 import com.thelightphone.sdk.ui.LightBottomBar
 import com.thelightphone.sdk.ui.LightIcon
-import com.thelightphone.sdk.ui.LightIconConfiguration
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightScrollView
 import com.thelightphone.sdk.ui.LightText
-import com.thelightphone.sdk.ui.LightTextInputEditor
 import com.thelightphone.sdk.ui.LightTextField
 import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightTheme
@@ -500,9 +497,9 @@ class AccountScreen(sealedActivity: SealedLightActivity) :
         submitLabel: String = "SAVE",
         onResult: (String) -> Unit = {},
     ) {
-        navigateTo(screenFactory = {
-            FieldEditorScreen(it, title, field.value, submitLabel)
-        }) { value ->
+        editText(title = title, text = field.value, submitLabel = submitLabel) { result ->
+            val value = (result as? LightTextEditResult.Submitted)?.text?.trim()
+                ?: return@editText
             field.value = value
             onResult(value)
         }
@@ -922,54 +919,5 @@ private fun EncryptionRow(
             variant = LightTextVariant.Heading,
             modifier = Modifier.offset(y = (-3).dp),
         )
-    }
-}
-
-/** The LP3 keyboard editor for a single settings field. Result: the edited
- *  text (trimmed; "" clears the field). The keyboard is stripped — no emoji,
- *  return, or voice keys (the passes code-entry style);
- *  the input centers vertically between the top bar and the keyboard. The
- *  submit label defaults to SAVE (field editors); the code entry passes
- *  SUBMIT; an optional [submitIcon] renders the
- *  submit as an icon instead of the label button (contacts search).
- */
-class FieldEditorScreen(
-    sealedActivity: SealedLightActivity,
-    private val title: String,
-    private val initial: String,
-    private val submitLabel: String = "SAVE",
-    private val submitIcon: LightIconConfiguration? = null,
-) : SimpleLightScreen<String>(sealedActivity) {
-
-    @Composable
-    override fun Content() {
-        val themeColors by LightThemeController.colors.collectAsState()
-        // Fixed options — no remote fetch, so the mic/emoji/return keys stay
-        // off even when the platform server would enable them.
-        val keyboardOptionsFlow = remember {
-            MutableStateFlow(
-                KeyboardOptions(
-                    emojis = emptyList(),
-                    displayReturn = false,
-                    displayVoice = false,
-                    enableKeyAnimation = true,
-                    swipeEnabled = false,
-                ),
-            )
-        }
-        val textState = rememberTextFieldState(initial)
-
-        LightTheme(colors = themeColors) {
-            LightTextInputEditor(
-                title = title,
-                state = textState,
-                keyboardOptionsFlow = keyboardOptionsFlow,
-                onSubmit = { result -> goBack(result.toString().trim()) },
-                onBack = { goBack() },
-                modifier = Modifier.background(LightThemeTokens.colors.background),
-                submitLabel = submitLabel,
-                submitIcon = submitIcon,
-            )
-        }
     }
 }

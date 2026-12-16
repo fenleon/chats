@@ -34,6 +34,10 @@ object ChatSettings {
     /** Typing indicator line under the thread's top bar. */
     val showTypingIndicator = MutableStateFlow(true)
 
+    /** Custom room labels: the Networks panel labels/filter and the contact
+     *  panel's LABEL action. Off hides them; the stored labels are kept. */
+    val showLabels = MutableStateFlow(true)
+
     private val KEYS: Map<MutableStateFlow<Boolean>, Preferences.Key<Boolean>> = mapOf(
         showReadStatus to booleanPreferencesKey("chats.show_read_status"),
         downloadOverMobile to booleanPreferencesKey("chats.download_over_mobile"),
@@ -41,6 +45,7 @@ object ChatSettings {
         showTimestamps to booleanPreferencesKey("chats.show_timestamps"),
         showMarkdown to booleanPreferencesKey("chats.show_markdown"),
         showTypingIndicator to booleanPreferencesKey("chats.show_typing_indicator"),
+        showLabels to booleanPreferencesKey("chats.show_labels"),
     )
 
     private var loaded = false

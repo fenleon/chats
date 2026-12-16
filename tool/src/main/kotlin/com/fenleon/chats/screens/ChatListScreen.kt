@@ -1,5 +1,6 @@
 package com.fenleon.chats.screens
 
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.fenleon.chats.ChatsMethods
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -385,15 +386,24 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
         val labelFilter by viewModel.labelFilter.collectAsState()
         val labels by ChatLabels.labels.collectAsState()
         val labelAssignments by ChatLabels.assignments.collectAsState()
+        val showLabels by ChatSettings.showLabels.collectAsState()
         val themeColors by LightThemeController.colors.collectAsState()
+        // Labels off (Settings → Features) drop the active label filter.
+        val effectiveLabelFilter = labelFilter.takeIf { showLabels }
         // Custom labels are tool-local (DataStore); load once per screen.
-        LaunchedEffect(Unit) { ChatLabels.load(lightContext) }
+        LaunchedEffect(Unit) {
+            ChatSettings.load(lightContext)
+            ChatLabels.load(lightContext)
+        }
         // A deleted/renamed label must not leave the list stuck on a filter
         // with no rooms — fall back to All.
-        LaunchedEffect(labels, labelFilter) {
-            if (labelFilter != null && labelFilter !in labels) {
+        LaunchedEffect(labels, effectiveLabelFilter) {
+            if (effectiveLabelFilter != null && effectiveLabelFilter !in labels) {
                 viewModel.labelFilter.value = null
             }
+        }
+        LaunchedEffect(showLabels) {
+            if (!showLabels) viewModel.labelFilter.value = null
         }
         // Re-arm the alert check on every tool start: its schedule survives
         // restarts, but the stored interval is the source of truth (Off
@@ -419,10 +429,10 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
         // Contacts/Search still list them.
         // A custom-label filter narrows to the rooms assigned that label;
         // otherwise the network filter applies (null = all).
-        val filteredRooms = remember(rooms, networkFilter, labelFilter, labelAssignments) {
+        val filteredRooms = remember(rooms, networkFilter, effectiveLabelFilter, labelAssignments) {
             rooms.filter { room ->
-                val matchesFilter = if (labelFilter != null) {
-                    labelAssignments[room.id] == labelFilter
+                val matchesFilter = if (effectiveLabelFilter != null) {
+                    labelAssignments[room.id] == effectiveLabelFilter
                 } else {
                     networkFilter == null || room.network == networkFilter
                 }
@@ -465,7 +475,7 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
         // the top each time. The guard remembers the filter
         // that last triggered the reset; a fresh composition re-initializes
         // it to the current filter, so a plain return is a no-op.
-        val activeFilter = labelFilter to networkFilter
+        val activeFilter = effectiveLabelFilter to networkFilter
         var filterAtLastReset by remember { mutableStateOf(activeFilter) }
         LaunchedEffect(activeFilter) {
             if (activeFilter != filterAtLastReset) {
@@ -587,7 +597,7 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                 // bar, so the header height matches every other titled screen.
                 // The null left/right slots render as
                 // spacers, so the title stays centered.
-                val activeAccount = labelFilter ?: networkFilter
+                val activeAccount = effectiveLabelFilter ?: networkFilter
                 if (activeAccount != null) {
                     LightTopBar(
                         // Refreshing replaces the title rather than stacking
@@ -599,16 +609,14 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                             } else {
                                 activeAccount
                             },
-                            onClick = labelFilter
+                            onClick = effectiveLabelFilter
                                 ?.takeUnless { showRefreshing }
                                 ?.let { label ->
                                     {
-                                        navigateTo(
-                                            screenFactory = {
-                                                LabelEditorScreen(it, "Rename label", label)
-                                            },
-                                        ) { name ->
-                                            if (name != null) {
+                                        editText(title = "Rename label", text = label) { result ->
+                                            val name = (result as? LightTextEditResult.Submitted)
+                                                ?.text?.trim().orEmpty()
+                                            if (name.isNotEmpty()) {
                                                 val stored =
                                                     ChatLabels.rename(lightContext, label, name)
                                                 if (stored != null) {
@@ -687,7 +695,7 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                                     },
                                 )
                                 connecting -> StatusText(LOADING_TEXT)
-                                labelFilter != null -> StatusText(
+                                effectiveLabelFilter != null -> StatusText(
                                     "Add contacts by labeling them in their contact panel",
                                 )
                                 else -> StatusText("No conversations")
@@ -722,7 +730,7 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
                                             it,
                                             networks,
                                             selectedNetwork = networkFilter,
-                                            selectedLabel = labelFilter,
+                                            selectedLabel = effectiveLabelFilter,
                                         )
                                     },
                                 ) { choice ->

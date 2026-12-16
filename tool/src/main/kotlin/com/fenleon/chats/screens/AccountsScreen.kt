@@ -1,5 +1,6 @@
 package com.fenleon.chats.screens
 
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.fenleon.chats.ChatLabels
+import com.fenleon.chats.ChatSettings
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.ui.LightBarButton
@@ -74,9 +76,13 @@ class AccountsScreen(
     override fun Content() {
         val themeColors by LightThemeController.colors.collectAsState()
         val labels by ChatLabels.labels.collectAsState()
-        val editing by editingState
+        val showLabels by ChatSettings.showLabels.collectAsState()
+        val editing = editingState.value && showLabels
 
-        LaunchedEffect(Unit) { ChatLabels.load(lightContext) }
+        LaunchedEffect(Unit) {
+            ChatSettings.load(lightContext)
+            ChatLabels.load(lightContext)
+        }
 
         LightTheme(colors = themeColors) {
             Column(
@@ -95,13 +101,16 @@ class AccountsScreen(
                     )
                     // Persistent EDIT, Button-sized with a 1-unit end inset —
                     // the SDK's own right slot is Fine-sized and flush.
-                    TopBarTextButton(
-                        text = if (editing) "DONE" else "EDIT",
-                        onClick = { editingState.value = !editingState.value },
-                        modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .padding(end = 1f.gridUnitsAsDp()),
-                    )
+                    // Labels off (Features): no label manager to open.
+                    if (showLabels) {
+                        TopBarTextButton(
+                            text = if (editing) "DONE" else "EDIT",
+                            onClick = { editingState.value = !editingState.value },
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = 1f.gridUnitsAsDp()),
+                        )
+                    }
                 }
                 LightScrollView(modifier = Modifier.weight(1f)) {
                     // Edit mode is a label manager: only the labels show.
@@ -112,7 +121,7 @@ class AccountsScreen(
                             onClick = { goBack(AccountChoice(null)) },
                         )
                     }
-                    labels.forEach { label ->
+                    if (showLabels) labels.forEach { label ->
                         AccountRow(
                             label = label,
                             // No selection underline while managing labels.
@@ -121,12 +130,12 @@ class AccountsScreen(
                             // otherwise it selects the label as the filter.
                             onClick = {
                                 if (editing) {
-                                    navigateTo(
-                                        screenFactory = {
-                                            LabelEditorScreen(it, "Rename label", label)
-                                        },
-                                    ) { name ->
-                                        if (name != null) ChatLabels.rename(lightContext, label, name)
+                                    editText(title = "Rename label", text = label) { result ->
+                                        val name = (result as? LightTextEditResult.Submitted)
+                                            ?.text?.trim().orEmpty()
+                                        if (name.isNotEmpty()) {
+                                            ChatLabels.rename(lightContext, label, name)
+                                        }
                                     }
                                 } else {
                                     goBack(AccountChoice(label, custom = true))
@@ -179,10 +188,10 @@ class AccountsScreen(
                             LightBarButton.Text(
                                 text = "ADD LABEL",
                                 onClick = {
-                                    navigateTo(
-                                        screenFactory = { LabelEditorScreen(it, "New label") },
-                                    ) { name ->
-                                        if (name != null) ChatLabels.add(lightContext, name)
+                                    editText(title = "New label", text = "") { result ->
+                                        val name = (result as? LightTextEditResult.Submitted)
+                                            ?.text?.trim().orEmpty()
+                                        if (name.isNotEmpty()) ChatLabels.add(lightContext, name)
                                     }
                                 },
                             ),

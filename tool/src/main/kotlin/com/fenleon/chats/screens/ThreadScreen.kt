@@ -34,6 +34,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
@@ -273,10 +274,23 @@ class ThreadViewModel(
      *  scroll (the composer's optimistic echo gets its scroll elsewhere),
      *  so the new row stayed below the fold (LP3 feedback 2026-09-25). */
     private var pinnedNewestId: String? = null
+    /** A voice note was just sent: scroll the row in even if the reader isn't
+     *  parked at the bottom. Consumed by the first newest-row change. */
+    private var pinToNewestOnNextMessage = false
+
+    fun scrollToNewestWhenPosted() {
+        pinToNewestOnNextMessage = true
+        loadNewest(quiet = true)
+    }
+
     /** Whether this device is E2EE-verified (false = encrypted rooms can't decrypt yet). */
     val e2eeVerified = MutableStateFlow<Boolean?>(null)
     /** Whether the room needs decryption (set from the first getMessages response). */
     val roomEncrypted = MutableStateFlow(false)
+
+    /** Whether the user may post here (Matrix power levels); false hides the
+     *  composer bar and REPLY (read-only / announcement rooms). */
+    val canSend = MutableStateFlow(true)
 
     /**
      * Mute state for the contact panel: starts from the room
@@ -597,6 +611,7 @@ class ThreadViewModel(
                 // filling (and the one-shot backstop hasn't already fired).
                 pendingSeed.value = page?.pendingSeed == true && loaded.isEmpty() && !pendingSeedRetryFired
                 roomEncrypted.value = page?.encrypted ?: false
+                page?.let { canSend.value = it.canSend }
                 playingEventId.value = page?.audioPlayingEventId
                 if (page?.audioPositionMs != null) {
                     playingPositionMs.value = page.audioPositionMs
@@ -628,8 +643,11 @@ class ThreadViewModel(
                 // [loadOlder] never change the newest id, so scroll-back is
                 // untouched.
                 val newestId = messages.value.lastOrNull()?.id
-                if (newestId != null && newestId != pinnedNewestId && savedScrollIndex == 0) {
-                    jumpToBottom.value = true
+                if (newestId != null && newestId != pinnedNewestId) {
+                    if (savedScrollIndex == 0 || pinToNewestOnNextMessage) {
+                        jumpToBottom.value = true
+                    }
+                    pinToNewestOnNextMessage = false
                 }
                 pinnedNewestId = newestId
                 // A successful non-empty serve updates the disk snapshot
@@ -1378,7 +1396,7 @@ private const val MAX_RESEND_ATTEMPTS = 2
 private const val RESEND_MAX_AGE_MS = 4L * 60 * 60 * 1000
 
 class ThreadScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
     private val room: ChatsMethods.GetRooms.Room,
 ) : LightScreen<Unit, ThreadViewModel>(sealedActivity) {
 
@@ -1389,6 +1407,9 @@ class ThreadScreen(
         ThreadViewModel(room).also {
             Snapshots.init(lightContext.filesDir)
             it.seedThreadFromSnapshot()
+            ChatClient.attachVoiceAudio(
+                com.thelightphone.sdk.audio.DefaultLightAudio(sealedActivity),
+            )
         }
 
     @Composable
@@ -1396,6 +1417,7 @@ class ThreadScreen(
         val messages by viewModel.messages.collectAsState()
         val loading by viewModel.loading.collectAsState()
         val pendingSeed by viewModel.pendingSeed.collectAsState()
+        val canSend by viewModel.canSend.collectAsState()
         val jumpToBottom by viewModel.jumpToBottom.collectAsState()
         val e2eeVerified by viewModel.e2eeVerified.collectAsState()
         val roomEncrypted by viewModel.roomEncrypted.collectAsState()
@@ -1427,7 +1449,7 @@ class ThreadScreen(
         // target here for the confirm panel.
         var contextMessage by remember { mutableStateOf<ChatsMethods.GetMessages.Message?>(null) }
         var unsendConfirm by remember { mutableStateOf<ChatsMethods.GetMessages.Message?>(null) }
-        // COPY confirmation flash (feedback 2026-09-09) — fullscreen "copy".
+        // COPY confirmation flash (feedback 2026-09-09) — fullscreen "copied".
         var copyFlash by remember { mutableStateOf(false) }
         // The panel's target resolved against the freshest polled snapshot (so
         // own-reaction detection never runs on a stale page) — declared here,
@@ -1502,25 +1524,7 @@ class ThreadScreen(
         // "seen" stays when the read position is behind our newest send
         // (marks how far they got). No evidence → no tag. Groups get no tag
         // at all (the isDirect gate at the call site).
-        val statusTag = remember(messages) {
-            val newestRead = messages.lastOrNull { it.isMine && (it.read || it.sendStatus == "READ") }
-            val newestMine = messages.lastOrNull { it.isMine }
-            val replyIsNewest = messages.lastOrNull()?.isMine == false
-            val seen = if (newestRead != null && newestRead.id == newestMine?.id && replyIsNewest) null
-                else newestRead?.id?.let { it to "seen" }
-            val delivered = newestMine
-                ?.takeIf { it.sendStatus == "DELIVERED" && !replyIsNewest }
-                ?.let { it.id to "delivered" }
-            // "sent": the homeserver acked the send (outbox event id) but the
-            // sync echo hasn't replaced the pending row yet — Beeper's
-            // SENT_PENDING_SERVER_ECHO. Real DELIVERED/READ evidence outranks
-            // it; it beats the older-message "seen" fallback.
-            val sent = newestMine
-                ?.takeIf { it.sendStatus == "SENT_PENDING_ECHO" && !replyIsNewest }
-                ?.let { it.id to "sent" }
-            val tag = if (newestRead?.id == newestMine?.id) seen ?: delivered else delivered ?: sent ?: seen
-            tag
-        }
+        val statusTag = remember(messages) { statusTagFor(messages) }
 
         // Infinite scroll + scroll-bar metrics, polled rather than
         // snapshotFlow-driven: in this Compose version reads of
@@ -1729,33 +1733,39 @@ class ThreadScreen(
                         )
                     }
                 }
-                LightBottomBar(
-                    modifier = Modifier.navigationBarsPadding(),
-                    items = listOf(
-                        // Record a voice note — bottom left, like the built-in
-                        // Messages app's layout (dev carried the same slot).
-                        LightBarButton.LightIcon(
-                            icon = LightIcons.MICROPHONE,
-                            onClick = {
-                                navigateTo(screenFactory = { RecordVoiceNoteScreen(it, room.id) })
-                            },
-                            contentDescription = "Record voice note",
+                // Read-only / announcement rooms: the user can't post here, so
+                // the composer bar stays hidden (only reactions remain).
+                if (canSend) {
+                    LightBottomBar(
+                        modifier = Modifier.navigationBarsPadding(),
+                        items = listOf(
+                            // Record a voice note — bottom left, like the built-in
+                            // Messages app's layout (dev carried the same slot).
+                            LightBarButton.LightIcon(
+                                icon = LightIcons.MICROPHONE,
+                                onClick = {
+                                    navigateTo(screenFactory = { RecordVoiceNoteScreen(it, room.id) }) { sent ->
+                                        if (sent) viewModel.scrollToNewestWhenPosted()
+                                    }
+                                },
+                                contentDescription = "Record voice note",
+                            ),
+                            // Attach a photo — bottom middle, between voice note and compose.
+                            LightBarButton.LightIcon(
+                                icon = LightIcons.ADD,
+                                onClick = {
+                                    navigateTo(screenFactory = { PickPhotoScreen(it, room.id) })
+                                },
+                                contentDescription = "Attach photo",
+                            ),
+                            LightBarButton.LightIcon(
+                                icon = LightIcons.COMPOSE_MESSAGE,
+                                onClick = { openComposer() },
+                                contentDescription = "New message",
+                            ),
                         ),
-                        // Attach a photo — bottom middle, between voice note and compose.
-                        LightBarButton.LightIcon(
-                            icon = LightIcons.ADD,
-                            onClick = {
-                                navigateTo(screenFactory = { PickPhotoScreen(it, room.id) })
-                            },
-                            contentDescription = "Attach photo",
-                        ),
-                        LightBarButton.LightIcon(
-                            icon = LightIcons.COMPOSE_MESSAGE,
-                            onClick = { openComposer() },
-                            contentDescription = "New message",
-                        ),
-                    ),
-                )
+                    )
+                }
             }
             // Context window: the long-pressed message's
             // panel over the bottom half — received rows get LIKE MESSAGE /
@@ -1775,6 +1785,7 @@ class ThreadScreen(
                 onReply = { contextTarget?.let { openComposer(reply = it) } },
                 onCopy = { copyFlash = true },
                 onDismiss = { contextMessage = null },
+                canReply = canSend,
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
             }
@@ -1791,7 +1802,7 @@ class ThreadScreen(
                     onDismiss = { unsendConfirm = null },
                 )
             }
-            // COPY confirmation: the fullscreen "copy" flash (was wired to
+            // COPY confirmation: the fullscreen "copied" flash (was wired to
             // the state but never mounted here, so the feed showed nothing).
             CopyFlashOverlay(visible = copyFlash, onDismiss = { copyFlash = false })
 
@@ -1811,7 +1822,20 @@ class ThreadScreen(
                 return@LaunchedEffect
             }
             if (jumpToBottom) {
-                listState.scrollToItem(0) // index 0 = the bottom in reverseLayout
+                // A new row can land in the same frame as this jump: the list
+                // anchors on the old row by key, leaving the inserted newest
+                // row (index 0) just below the fold. Re-assert after layout
+                // until the bottom actually holds.
+                var tries = 0
+                do {
+                    listState.scrollToItem(0) // index 0 = the bottom in reverseLayout
+                    withFrameNanos { }
+                    tries++
+                } while (
+                    (listState.firstVisibleItemIndex != 0 ||
+                        listState.firstVisibleItemScrollOffset != 0) && tries < 5
+                )
+                viewModel.saveScroll(0, 0)
                 viewModel.jumpToBottom.value = false
             }
         }
@@ -2010,6 +2034,33 @@ internal data class ThreadRow(
  * timestamp carries the day tag ("Yesterday", the weekday, or "Aug 12" —
  * never "Today").
  */
+/**
+ * Delivery tag under the newest own message ("sent" → "delivered" → "seen"),
+ * or null. "sent" holds from the homeserver ack through the sync echo until
+ * real delivery/read evidence lands, so the tag never blinks out between
+ * sent and delivered (LP3 feedback 2026-12-16).
+ */
+internal fun statusTagFor(messages: List<ChatsMethods.GetMessages.Message>): Pair<String, String>? {
+    val newestRead = messages.lastOrNull { it.isMine && (it.read || it.sendStatus == "READ") }
+    val newestMine = messages.lastOrNull { it.isMine }
+    val replyIsNewest = messages.lastOrNull()?.isMine == false
+    val seen = if (newestRead != null && newestRead.id == newestMine?.id && replyIsNewest) null
+        else newestRead?.id?.let { it to "seen" }
+    val delivered = newestMine
+        ?.takeIf { it.sendStatus == "DELIVERED" && !replyIsNewest }
+        ?.let { it.id to "delivered" }
+    val sent = newestMine
+        ?.takeIf {
+            !replyIsNewest &&
+                !it.id.startsWith(LOCAL_ROW_PREFIX) &&
+                it.sendStatus?.startsWith("FAIL_") != true &&
+                it.sendStatus != "DELIVERED" &&
+                it.sendStatus != "READ"
+        }
+        ?.let { it.id to "sent" }
+    return if (newestRead?.id == newestMine?.id) seen ?: delivered else delivered ?: sent ?: seen
+}
+
 internal fun buildThreadRows(messages: List<ChatsMethods.GetMessages.Message>): List<ThreadRow> {
     val rows = mutableListOf<ThreadRow>()
     var prevDay: LocalDate? = null

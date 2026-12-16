@@ -289,6 +289,24 @@ class PhotoAttachmentTest {
     }
 
     @Test
+    fun readOnlyRoomDropsReplyButKeepsReactions() {
+        assertEquals(
+            listOf(ContextMenuAction.LIKE, ContextMenuAction.REACT, ContextMenuAction.COPY),
+            resolveContextMenuActions(
+                messageId = "\$event789",
+                isMine = false,
+                contentType = "text",
+                copyText = "hi",
+                canEdit = false,
+                canUnsend = false,
+                reactionsOn = true,
+                ownReaction = null,
+                canReply = false,
+            ),
+        )
+    }
+
+    @Test
     fun missingImageTapResendsFailedLocalPhotoAndRefetchesSentPhoto() {
         // Failed local photo: resend wins over media refetch.
         assertEquals(

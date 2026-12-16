@@ -1,5 +1,6 @@
 package com.fenleon.chats.screens
 
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -86,10 +87,10 @@ class LabelPickerScreen(
                         LightBarButton.Text(
                             text = "ADD NEW",
                             onClick = {
-                                navigateTo(
-                                    screenFactory = { LabelEditorScreen(it, "New label") },
-                                ) { name ->
-                                    if (name != null) {
+                                editText(title = "New label", text = "") { result ->
+                                    val name = (result as? LightTextEditResult.Submitted)
+                                        ?.text?.trim().orEmpty()
+                                    if (name.isNotEmpty()) {
                                         val stored = ChatLabels.add(lightContext, name)
                                         if (stored != null) {
                                             ChatLabels.assign(lightContext, roomId, stored)

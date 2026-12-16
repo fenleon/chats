@@ -101,6 +101,7 @@ fun ContextWindowOverlay(
     onReply: () -> Unit,
     onCopy: () -> Unit,
     onDismiss: () -> Unit,
+    canReply: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     if (message == null) return
@@ -154,6 +155,7 @@ fun ContextWindowOverlay(
                     canUnsend = message.canUnsend,
                     reactionsOn = reactionsOn,
                     ownReaction = ownReaction,
+                    canReply = canReply,
                 )
                 val rows: List<Pair<String, () -> Unit>> = actions.map { action ->
                     action.label to when (action) {
@@ -244,8 +246,9 @@ fun ContextWindowOverlay(
     }
 }
 
-/** A COPY confirmation: a fullscreen black panel with "copy" centered for one
- *  second (LP3 feedback 2026-09-09) — replaces the system clipboard overlay.
+/** A COPY confirmation: a fullscreen black panel with "copied" centered for one
+ *  second (LP3 feedback 2026-09-09; wording 2026-12-16) — replaces the system
+ *  clipboard overlay on copy.
  *  A tap dismisses it immediately. Mounted over the thread and the composer
  *  alike; both screens' COPY actions flip [visible]. The label wears the
  *  native overlay size — the raw Heading style, the volume-panel replica's
@@ -269,7 +272,7 @@ fun CopyFlashOverlay(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "copy",
+            text = "copied",
             color = Color.White,
             style = LightThemeTokens.typography.heading,
         )

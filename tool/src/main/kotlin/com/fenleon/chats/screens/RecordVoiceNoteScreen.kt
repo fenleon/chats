@@ -1,10 +1,6 @@
 package com.fenleon.chats.screens
 
 import com.fenleon.chats.ChatsMethods
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
-import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.os.SystemClock
 import android.text.format.DateUtils
@@ -32,6 +28,12 @@ import com.thelightphone.sdk.PermissionRequestLauncher
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SealedLightContext
 import com.thelightphone.sdk.SimpleLightScreen
+import com.thelightphone.sdk.audio.DefaultLightAudio
+import com.thelightphone.sdk.audio.LightAudio
+import com.thelightphone.sdk.audio.LightAudioPlayer
+import com.thelightphone.sdk.audio.LightAudioUsage
+import com.thelightphone.sdk.audio.LightPlaybackState
+import com.thelightphone.sdk.audio.LightPlayerSpec
 import com.thelightphone.sdk.checkPermission
 import com.thelightphone.sdk.rememberPermissionRequestLauncher
 import com.thelightphone.sdk.shared.LightServiceMethod
@@ -67,15 +69,15 @@ import kotlinx.coroutines.withContext
  * silent drop.
  */
 class RecordVoiceNoteScreen(
-    sealedActivity: SealedLightActivity,
+    private val sealedActivity: SealedLightActivity,
     private val roomId: String,
-) : LightScreen<Unit, RecordVoiceNoteViewModel>(sealedActivity) {
+) : LightScreen<Boolean, RecordVoiceNoteViewModel>(sealedActivity) {
 
     override val viewModelClass: Class<RecordVoiceNoteViewModel>
         get() = RecordVoiceNoteViewModel::class.java
 
     override fun createViewModel(): RecordVoiceNoteViewModel =
-        RecordVoiceNoteViewModel(roomId, lightContext)
+        RecordVoiceNoteViewModel(roomId, lightContext, DefaultLightAudio(sealedActivity))
 
     @Composable
     override fun Content() {
@@ -213,7 +215,7 @@ class RecordVoiceNoteScreen(
                         if ((previewing || sendFailed) && !sending) {
                             LightBarButton.Text(
                                 text = "SEND",
-                                onClick = { viewModel.sendCurrent { goBack() } },
+                                onClick = { viewModel.sendCurrent { goBack(true) } },
                             )
                         } else {
                             null
@@ -228,7 +230,8 @@ class RecordVoiceNoteScreen(
 class RecordVoiceNoteViewModel(
     private val roomId: String,
     private val lightContext: SealedLightContext,
-) : LightViewModel<Unit>() {
+    private val audio: LightAudio,
+) : LightViewModel<Boolean>() {
 
     val recording = mutableStateOf(false)
     val previewing = mutableStateOf(false)
@@ -242,14 +245,14 @@ class RecordVoiceNoteViewModel(
     private var recordingStartedAt: Long? = null
     private var recorder: MediaRecorder? = null
     private var outputFile: File? = null
-    private var previewPlayer: MediaPlayer? = null
-    private var recordFocusRequest: AudioFocusRequest? = null
-    private var previewFocusRequest: AudioFocusRequest? = null
+    /** SDK player for the pre-send preview (speech usage → media volume,
+     *  the system volume panel controls it). */
+    private var previewPlayer: LightAudioPlayer? = null
     /** True between a fired permission launch and the screen's return. */
     private var awaitingMicPermission = false
     private var micLauncher: PermissionRequestLauncher? = null
 
-    override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
+    override fun onScreenShow(screen: SimpleLightScreen<Boolean>) {
         super.onScreenShow(screen)
         if (!awaitingMicPermission) return
         awaitingMicPermission = false
@@ -326,27 +329,8 @@ class RecordVoiceNoteViewModel(
         outputFile = file
         recordingStartedAt = SystemClock.elapsedRealtime()
         elapsedSeconds.value = 0
-        // Pause whatever is playing in the background (music, a podcast, a
-        // voice note) for the take — transient focus, released on stop.
-        recordFocus()
         recording.value = true
     }
-
-    /** Transient media focus while recording — background audio pauses. */
-    private fun recordFocus() {
-        if (recordFocusRequest != null) return
-        recordFocusRequest = requestTransientSpeechFocus()
-    }
-
-    /** Builds + requests transient media focus with speech content (the
-     *  shared shape of the recorder and pre-send-preview blocks). */
-    private fun requestTransientSpeechFocus(): AudioFocusRequest? {
-        // No audio focus (no audioManager wrap in the Tool Library build) —
-        // other media keeps playing while a note records.
-        return null
-    }
-
-    private fun abandonFocus(request: AudioFocusRequest?) = Unit
 
     /** Stops + releases the recorder (idempotent). */
     private fun releaseRecorder() {
@@ -362,8 +346,6 @@ class RecordVoiceNoteViewModel(
         // "show you the final length where it was counting").
         finalDurationSeconds.value = elapsedSeconds.value
         recording.value = false
-        abandonFocus(recordFocusRequest)
-        recordFocusRequest = null
         // Only enter the preview state if there's a take to preview.
         previewing.value = outputFile != null
     }
@@ -372,56 +354,61 @@ class RecordVoiceNoteViewModel(
     private fun togglePreviewPlayback() {
         val player = previewPlayer
         when {
-            player != null && player.isPlaying -> {
+            player != null && player.isPlaying.value -> {
                 player.pause()
                 playing.value = false
-                abandonFocus(previewFocusRequest)
-                previewFocusRequest = null
             }
             player != null -> {
                 player.seekTo(0)
-                player.start()
+                player.play()
                 playing.value = true
-                previewFocus()
             }
             else -> {
                 val file = outputFile ?: return
+                val created = newPreviewPlayer() ?: return
                 runCatching {
-                    MediaPlayer().apply {
-                        // Media/speech classification so hardware volume
-                        // buttons control the preview (feedback 2026-08-14).
-                        setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                .build(),
-                        )
-                        setOnCompletionListener {
-                            playing.value = false
-                            abandonFocus(previewFocusRequest)
-                            previewFocusRequest = null
-                        }
-                        setOnErrorListener { _, _, _ ->
-                            playing.value = false
-                            abandonFocus(previewFocusRequest)
-                            previewFocusRequest = null
-                            true
-                        }
-                        setDataSource(file.absolutePath)
-                        prepare()
-                        start()
-                    }.also { previewPlayer = it }
+                    created.setSource(file)
+                    created.play()
                     playing.value = true
-                    previewFocus()
-                }
+                }.onFailure { playing.value = false }
             }
         }
     }
 
-    /** Transient media focus while the pre-send preview plays. */
-    private fun previewFocus() {
-        if (previewFocusRequest != null) return
-        previewFocusRequest = requestTransientSpeechFocus()
+    private fun newPreviewPlayer(): LightAudioPlayer? {
+        if (previewPlayer != null) return previewPlayer
+        val player = runCatching {
+            audio.newPlayer(
+                LightPlayerSpec(
+                    usage = LightAudioUsage.Speech,
+                    playback = com.thelightphone.sdk.audio.LightAudioPlayback.Detached,
+                ),
+            )
+        }.getOrNull() ?: return null
+        previewPlayer = player
+        viewModelScope.launch {
+            player.playbackState.collect { state ->
+                if (state == LightPlaybackState.Ended) playing.value = false
+            }
+        }
+        viewModelScope.launch {
+            player.error.collect { error ->
+                if (error != null) playing.value = false
+            }
+        }
+        return player
+    }
+
+    private fun stopPreviewPlayer() {
+        runCatching { previewPlayer?.stop() }
+        runCatching { previewPlayer?.release() }
+        previewPlayer = null
+        playing.value = false
+    }
+
+    override fun onCleared() {
+        stopPreviewPlayer()
+        super.onCleared()
     }
 
     /**
@@ -429,10 +416,7 @@ class RecordVoiceNoteViewModel(
      * idle "tap to record" step, so the new take begins immediately.
      */
     fun retryRecording() {
-        runCatching { previewPlayer?.release() }
-        previewPlayer = null
-        abandonFocus(previewFocusRequest)
-        previewFocusRequest = null
+        stopPreviewPlayer()
         outputFile?.delete()
         outputFile = null
         previewing.value = false
@@ -447,7 +431,7 @@ class RecordVoiceNoteViewModel(
         elapsedSeconds.value = when {
             recording.value -> recordingStartedAt
                 ?.let { ((SystemClock.elapsedRealtime() - it) / 1000).toInt() } ?: 0
-            playing.value -> (previewPlayer?.currentPosition?.let { (it / 1000).toInt() }
+            playing.value -> (previewPlayer?.positionMs?.value?.let { (it / 1000).toInt() }
                 ?: finalDurationSeconds.value).coerceAtMost(finalDurationSeconds.value)
             else -> elapsedSeconds.value
         }
@@ -460,10 +444,7 @@ class RecordVoiceNoteViewModel(
         previewing.value = false
         sendFailed.value = false
         sending.value = true
-        runCatching { previewPlayer?.release() }
-        previewPlayer = null
-        abandonFocus(previewFocusRequest)
-        previewFocusRequest = null
+        stopPreviewPlayer()
         if (file.length() <= 0) {
             file.delete()
             sending.value = false
@@ -488,19 +469,14 @@ class RecordVoiceNoteViewModel(
     }
 
     /** Leaving the screen mid-recording discards the take (dev's onStop rule). */
-    override fun onScreenHide(screen: SimpleLightScreen<Unit>) {
+    override fun onScreenHide(screen: SimpleLightScreen<Boolean>) {
         super.onScreenHide(screen)
         discardRecording()
     }
 
     private fun discardRecording() {
         releaseRecorder()
-        runCatching { previewPlayer?.release() }
-        previewPlayer = null
-        abandonFocus(recordFocusRequest)
-        recordFocusRequest = null
-        abandonFocus(previewFocusRequest)
-        previewFocusRequest = null
+        stopPreviewPlayer()
         outputFile?.delete()
         outputFile = null
         recordingStartedAt = null

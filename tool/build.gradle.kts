@@ -12,6 +12,18 @@ val chatsR8Rules = File(buildDir, "chats-r8.pro").apply {
         # Optional AndroidX window extensions (may be absent on some devices)
         # and APIs not on the compile classpath.
         -dontwarn androidx.window.**
+
+        # Strip android.util.Log calls from release builds: released artifacts
+        # must not write message metadata to logcat (issue #54).
+        -assumenosideeffects class android.util.Log {
+            public static int v(...);
+            public static int d(...);
+            public static int i(...);
+            public static int w(...);
+            public static int e(...);
+            public static int wtf(...);
+            public static boolean isLoggable(...);
+        }
         """.trimIndent() + "\n",
     )
 }

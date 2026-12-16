@@ -283,6 +283,12 @@ object ChatsMethods {
              * bump or its one-shot retry lands, instead of "No messages yet."
              */
             val pendingSeed: Boolean = false,
+            /**
+             * Whether the signed-in user may post a message in this room
+             * (Matrix power levels). False for read-only/announcement rooms:
+             * the thread hides its bottom bar and the REPLY action.
+             */
+            val canSend: Boolean = true,
         )
     }
 

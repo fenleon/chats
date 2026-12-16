@@ -141,6 +141,7 @@ import de.connect2x.trixnity.client.store.GlobalAccountDataStore
 import de.connect2x.trixnity.client.store.KeyStore
 import de.connect2x.trixnity.client.store.OlmCryptoStore
 import de.connect2x.trixnity.client.store.Room as MatrixRoom
+import de.connect2x.trixnity.client.store.RoomOutboxMessage
 import de.connect2x.trixnity.client.store.RoomTimelineStore
 import de.connect2x.trixnity.client.store.StoredSecretKeyRequest
 import de.connect2x.trixnity.client.store.StoreTransactionManager
@@ -211,6 +212,16 @@ import org.koin.core.module.dsl.singleOf
 import org.koin.core.qualifier.named
 import org.koin.dsl.module
 import kotlin.time.Duration.Companion.seconds
+
+/**
+ * Whether an outbox error is worth retrying automatically. Trixnity's
+ * [RoomOutboxMessage.SendError.Unknown] is what a transport failure (offline,
+ * timeout, server trouble) records; the typed errors are terminal (bad
+ * request, permissions, encryption, media too large). Top-level so unit tests
+ * can exercise it without loading [MatrixRepository]'s Android static state.
+ */
+internal fun retryableOutboxError(error: RoomOutboxMessage.SendError?): Boolean =
+    error is RoomOutboxMessage.SendError.Unknown
 
 /**
  * The Chats Matrix core. Owns the [MatrixClient] lifecycle — login, session
@@ -446,11 +457,12 @@ object MatrixRepository {
     private var activeRoomId: String? = null
 
     // --- Voice-note playback -------------------------------------
-    // The companion plays m.audio messages (the tool runtime forbids audio
-    // playback APIs): PlayVoiceNote downloads the audio (decrypting when the
-    // room is encrypted) and plays it with a plain MediaPlayer. The tool
-    // highlights the playing row via the audioPlayingEventId the GetMessages
-    // response carries, so no extra polling RPC is needed.
+    // Voice notes play through the SDK's LightAudioPlayer (media/speech
+    // usage): it requests audio focus automatically and LightOS reads its
+    // usage, so the system's native volume panel controls media volume — no
+    // in-app panel and no volume-key interception. The tool highlights the
+    // playing row via the audioPlayingEventId the GetMessages response
+    // carries.
 
     /** Event id of the voice note currently playing (null = nothing playing). */
     @Volatile
@@ -471,27 +483,66 @@ object MatrixRepository {
     @Volatile
     private var playingAudioRoomId: String? = null
 
-    /** Player owned by the companion; released when playback ends or changes. */
+    /** Process-wide SDK player created on first attach (see [attachVoiceAudio]). */
     @Volatile
-    private var audioPlayer: android.media.MediaPlayer? = null
+    private var audioPlayer: com.thelightphone.sdk.audio.LightAudioPlayer? = null
 
     @Volatile
     private var audioPlayerFile: java.io.File? = null
-
-    /**
-     * The audio-focus request held while a voice note plays. Playback is
-     * classified as media/speech and holds transient focus, so the hardware
-     * volume buttons control it and another app's playback pauses ours —
-     * without explicit attributes some builds route voice notes to a stream
-     * the rocker doesn't touch.
-     */
-
 
     fun audioPlayingEventId(): String? = playingAudioEventId
 
     /** Playback position (ms) of the playing voice note, or null when idle. */
     fun audioPositionMs(): Long? =
-        audioPlayer?.takeIf { playingAudioEventId != null }?.currentPosition?.toLong()
+        audioPlayer?.takeIf { playingAudioEventId != null }?.positionMs?.value
+
+    /**
+     * Creates the shared voice-note player from a screen's SDK audio factory.
+     * Idempotent — one player per process; the screen's SealedLightActivity
+     * is the only source of the factory, so the first thread screen hands it
+     * over. LightAudioPlayer is created on the calling (main) thread and all
+     * its controls run on Main.
+     */
+    fun attachVoiceAudio(audio: com.thelightphone.sdk.audio.LightAudio) {
+        if (audioPlayer != null) return
+        val player = runCatching {
+            audio.newPlayer(
+                com.thelightphone.sdk.audio.LightPlayerSpec(
+                    usage = com.thelightphone.sdk.audio.LightAudioUsage.Speech,
+                    playback = com.thelightphone.sdk.audio.LightAudioPlayback.Detached,
+                ),
+            )
+        }.getOrNull() ?: return
+        audioPlayer = player
+        scope.launch {
+            player.playbackState.collect { state ->
+                if (state == com.thelightphone.sdk.audio.LightPlaybackState.Ended &&
+                    playingAudioEventId != null
+                ) {
+                    val finishedId = playingAudioEventId
+                    val finishedRoom = playingAudioRoomId
+                    releaseFinishedPlayback()
+                    if (finishedId != null && finishedRoom != null) {
+                        autoPlayNextAudio(finishedRoom, finishedId)
+                    }
+                }
+            }
+        }
+        scope.launch {
+            player.error.collect { error ->
+                if (error != null && playingAudioEventId != null) {
+                    android.util.Log.w(TAG, "playVoiceNote: playback error ${error.diagnostic}")
+                    stopAudioPlayback()
+                }
+            }
+        }
+        scope.launch {
+            player.durationMs.collect { ms ->
+                val playing = playingAudioEventId ?: return@collect
+                if (ms > 0) voiceDurationMsByEvent[playing] = ms
+            }
+        }
+    }
 
     /**
      * Voice-note sends awaiting their sync echo (room key → txn → send info).
@@ -754,6 +805,11 @@ object MatrixRepository {
                     // (open-only sync).
                     inProcessSyncRunning = false
                     if (syncWanted) startSyncLoop()
+                    // Trixnity parks a send that failed while offline with a
+                    // recorded sendError and never retries it on its own —
+                    // clear those so queued sends go out now that the network
+                    // is back (issue #53).
+                    runCatching { retryParkedOutboxSends(c) }
                 }
             }
         }
@@ -2842,6 +2898,17 @@ object MatrixRepository {
      * cursors) and rides the same path; only a cursor the store can't place
      * at all computes from itself, seeded behind.
      */
+    /** Whether the signed-in user may post a message in [roomId] (Matrix
+     *  power levels — read-only/announcement rooms say false). Drives the
+     *  thread's composer/reply visibility (LP3 feedback 2026-12-16). */
+    suspend fun canSendMessage(roomId: String): Boolean {
+        val c = client ?: return true
+        val matrixRoomId = runCatching { RoomId(roomId) }.getOrNull() ?: return true
+        return withTimeoutOrNull(ROOM_BUDGET_MS) {
+            c.user.canSendEvent(matrixRoomId, RoomMessageEventContent.TextBased.Text::class).first()
+        } ?: true
+    }
+
     suspend fun getMessages(
         roomId: String,
         beforeEventId: String?,
@@ -4177,7 +4244,10 @@ object MatrixRepository {
             timestampMs = timestampMs,
             isMine = true,
             sendStatus = when {
-                outbox?.sendError != null -> "FAIL_LOCAL_SEND"
+                // A retryable error (offline send) stays the optimistic
+                // pending row — "sending" — until the auto-retry lands or a
+                // terminal error proves the send failed (issue #53).
+                outbox?.sendError != null && !retryableOutboxError(outbox.sendError) -> "FAIL_LOCAL_SEND"
                 // Beeper's SENT_PENDING_SERVER_ECHO parity: the homeserver ack
                 // (outbox event id) flips the row to "sent" while the sync echo
                 // is still in flight; the echo then replaces this row wholesale.
@@ -4254,6 +4324,34 @@ object MatrixRepository {
             }
             android.util.Log.d(TAG, "outbox: rebuilt $rebuilt pending echo rows after restart")
         }
+        // A send parked by an offline failure before the app restarted would
+        // otherwise stay failed forever — retry it on attach if the network
+        // is up (issue #53).
+        runCatching { retryParkedOutboxSends(c) }
+    }
+
+    /** Clears the recorded send error on every outbox row parked on a
+     *  retryable failure so Trixnity's outbox loop re-sends the same
+     *  transaction (PUT is idempotent by txn id). Called on reconnect and on
+     *  client attach (issue #53). */
+    private suspend fun retryParkedOutboxSends(c: MatrixClient) {
+        val flows = withTimeoutOrNull(OUTBOX_RECONSTRUCT_BUDGET_MS) {
+            c.room.getOutbox().first()
+        } ?: return
+        var retried = 0
+        for (flow in flows) {
+            val om = withTimeoutOrNull(OUTBOX_RECONSTRUCT_BUDGET_MS) { flow.first() } ?: continue
+            if (om.isDraft || om.eventId != null) continue
+            if (!retryableOutboxError(om.sendError)) continue
+            if (runCatching {
+                    c.room.retrySendMessage(om.roomId, om.transactionId)
+                    true
+                }.getOrDefault(false)
+            ) retried++
+        }
+        if (retried > 0) {
+            android.util.Log.d(TAG, "outbox: retried $retried parked send(s)")
+        }
     }
 
     /** Adds [value] under [txnId] only when absent — never clobbers a live send. */
@@ -4273,7 +4371,7 @@ object MatrixRepository {
         limit: Int,
         fast: Boolean = false,
     ): MessagesPage {
-        val c = client ?: return MessagesPage(emptyList(), false)
+        val c = client ?: return MessagesPage(emptyList(), false, pendingSeed = true)
         val matrixRoomId = RoomId(roomId)
 
         // Broadcast channels (you + the channel ghost) echo your own posts
@@ -4294,17 +4392,18 @@ object MatrixRepository {
         // [keepCursor] keeps that event as the page's newest row; older pages
         // drop their boundary cursor instead.
         val keepCursor = beforeEventId == null
-        val pageCursor = if (keepCursor) {
+        val storedRoom = if (keepCursor) {
             withTimeoutOrNull(ROOM_BUDGET_MS) {
-                c.room.getById(matrixRoomId).firstOrNull()?.lastEventId?.full
+                c.room.getById(matrixRoomId).firstOrNull()
             }
-        } else {
-            beforeEventId
-        }
+        } else null
+        val pageCursor = if (keepCursor) storedRoom?.lastEventId?.full else beforeEventId
         if (keepCursor && pageCursor == null) {
-            // No events in the room at all (the getById read is a cache hit —
-            // only an empty room misses).
-            return MessagesPage(emptyList(), false)
+            // A room the store doesn't know yet is sync still warming — keep
+            // the "Loading messages…" placeholder instead of flashing "No
+            // messages yet." before its rows land (LP3 feedback 2026-12-16).
+            // A stored room with no events is genuinely empty.
+            return MessagesPage(emptyList(), false, pendingSeed = storedRoom == null)
         }
 
         // Lazy per-room decrypt, but seeded BEFORE the walk: the seed read
@@ -5695,7 +5794,12 @@ object MatrixRepository {
                 val om = runCatching {
                     c.room.getOutbox(matrixRoomId, txnId).first()
                 }.getOrNull() ?: return@launch
-                val acked = om.eventId != null || om.sendError != null
+                // A retryable error (offline send) is NOT an ack: keep the
+                // row in its optimistic "sending" state and re-arm the parked
+                // outbox entry on a later kick (issue #53). Only a real event
+                // id or a terminal error resolves the watch.
+                val retryableError = retryableOutboxError(om.sendError)
+                val acked = om.eventId != null || (om.sendError != null && !retryableError)
                 if (acked != lastAcked) {
                     lastAcked = acked
                     bumpMessagePageRevision(matrixRoomId.full)
@@ -5707,16 +5811,21 @@ object MatrixRepository {
                 // sync-state change. A successful round sets state RUNNING
                 // (SyncApiClient), which interrupts that sleep immediately, so
                 // re-fire the send-wake round every 5 s while the ack is
-                // missing.
+                // missing. A row parked on a recorded retryable error is
+                // re-armed instead — Trixnity's outbox loop skips errored rows.
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now - lastKickAt >= SEND_KICK_INTERVAL_MS) {
                     lastKickAt = now
-                    timedSyncOnce(c, "send-retry")
-                        .onFailure { android.util.Log.w(TAG, "send-retry sync failed: ${it.message}") }
+                    if (retryableError) {
+                        runCatching { c.room.retrySendMessage(matrixRoomId, txnId) }
+                    } else {
+                        timedSyncOnce(c, "send-retry")
+                            .onFailure { android.util.Log.w(TAG, "send-retry sync failed: ${it.message}") }
+                    }
                 }
             }
         }
-        android.util.Log.d(TAG, "SendMessage: room=$roomId txn=$txnId body=$body")
+        android.util.Log.d(TAG, "SendMessage: room=$roomId txn=$txnId chars=${body.length}")
         // No composer hold for the homeserver ack: the thread's pending-row
         // machinery (optimistic injection via bumpMessagePageRevision + the
         // pending override in the room list) renders the send instantly, and
@@ -5737,7 +5846,7 @@ object MatrixRepository {
             // failure maps to null on the tool side and the resend looked like
             // a no-op. Log the full stack so the
             // next resend attempt is diagnosable.
-            android.util.Log.e(TAG, "SendMessage FAILED room=$roomId body=$body", e)
+            android.util.Log.e(TAG, "SendMessage FAILED room=$roomId chars=${body.length}", e)
             Diagnostics.record("send ${Diagnostics.short(roomId)} failed ${Diagnostics.err(e)}")
             throw e
         }
@@ -6205,16 +6314,16 @@ object MatrixRepository {
      * Toggles playback of an m.audio message: stops any current playback and
      * plays [eventId], or stops it if it is already the one playing. Downloads
      * the audio (decrypting when the room is encrypted — the timeline content
-     * carries the EncryptedFile) to a cache file and plays it with a plain
-     * [android.media.MediaPlayer]; playback lives in the companion because the
-     * tool runtime forbids media APIs. @return (playing, error).
+     * carries the EncryptedFile) to a cache file and plays it through the SDK
+     * [com.thelightphone.sdk.audio.LightAudioPlayer] (see [attachVoiceAudio]).
+     * @return (playing, error).
      */
     suspend fun playVoiceNote(roomId: String, eventId: String): Pair<Boolean, String?> {
         var c = client ?: return false to "not logged in"
         // Tap the playing row again → PAUSE (keeps the position; the next tap
         // on the same row resumes from there).
         if (playingAudioEventId == eventId) {
-            runCatching { audioPlayer?.pause() }
+            withContext(Dispatchers.Main) { runCatching { audioPlayer?.pause() } }
             playingAudioEventId = null
             pausedAudioEventId = eventId
             android.util.Log.d(TAG, "playVoiceNote: paused $eventId")
@@ -6223,7 +6332,7 @@ object MatrixRepository {
         // Tap the PAUSED row again → RESUME from the pause point (no re-download,
         // no position reset).
         if (pausedAudioEventId == eventId && audioPlayer != null) {
-            runCatching { audioPlayer?.start() }
+            withContext(Dispatchers.Main) { runCatching { audioPlayer?.play() } }
             pausedAudioEventId = null
             playingAudioEventId = eventId
             android.util.Log.d(TAG, "playVoiceNote: resumed $eventId")
@@ -6238,7 +6347,7 @@ object MatrixRepository {
         // died silently; the second tap worked because the system player had
         // already resumed and didn't steal again). The focus is still released
         // on logout/teardown and on player error.
-        stopAudioPlayback(releaseFocus = false)
+        stopAudioPlayback()
         // A still-pending send: the echoed event isn't in the store yet, but
         // the server kept a copy of the recorded file when the note was sent
         // ([sendVoiceNote]) — play that instead of resolving by event id.
@@ -6253,7 +6362,7 @@ object MatrixRepository {
                 if (runCatching { local.copyTo(tmp, overwrite = true) }.isSuccess) {
                     android.util.Log.d(TAG, "playVoiceNote: playing local pending audio (id=$eventId)")
                     return playLocalAudioFile(
-                        ctx, roomId, eventId, tmp,
+                        roomId, eventId, tmp,
                         successDetail = "playing local pending audio (id=$eventId, ${tmp.length()} bytes)",
                         failureDetail = "for local pending audio (id=$eventId, ${tmp.length()} bytes)",
                     )
@@ -6270,7 +6379,7 @@ object MatrixRepository {
                 if (runCatching { cached.copyTo(tmp, overwrite = true) }.isSuccess) {
                     android.util.Log.d(TAG, "playVoiceNote: playing cached audio (id=$eventId)")
                     return playLocalAudioFile(
-                        ctx, roomId, eventId, tmp,
+                        roomId, eventId, tmp,
                         successDetail = "playing cached audio (id=$eventId, ${tmp.length()} bytes)",
                         failureDetail = "for cached audio (id=$eventId)",
                     )
@@ -6363,7 +6472,7 @@ object MatrixRepository {
                 // A fast failure proves the engine answers — not a wedge.
             },
         ) ?: return false to "audio download failed"
-        // The temp file must carry the ACTUAL format: MediaPlayer's file-source
+        // The temp file must carry the ACTUAL format: the player's file-source
         // path uses the extension as an extractor hint, and Beeper/WhatsApp
         // audio files (ogg/opus, mp3, aac…) mislabeled ".m4a" fail to prepare.
         // Incoming notes often lack a usable mimetype (our own sends always set
@@ -6401,10 +6510,10 @@ object MatrixRepository {
             if (ext.isEmpty()) "voice_$eventId" else "voice_$eventId.$ext",
         )
         runCatching { tmp.writeBytes(playBytes) }.getOrElse { return false to "audio write failed" }
-        // Shared fd-based playback tail (media attributes, audio focus, the
-        // file-descriptor data source — see [playLocalAudioFile]).
+        // Shared playback tail (SDK player, speech usage — see
+        // [playLocalAudioFile]).
         return playLocalAudioFile(
-            ctx, roomId, eventId, tmp,
+            roomId, eventId, tmp,
             successDetail = "playing $eventId (${playBytes.size} bytes, ext=$ext, mime=$mime, " +
                 "head=${playBytes.take(8).joinToString("") { "%02x".format(it) }})",
             failureDetail = "for $eventId (ext=$ext, mime=$mime, size=${bytes.size}, " +
@@ -6413,98 +6522,42 @@ object MatrixRepository {
     }
 
     /**
-     * fd-based playback tail shared by downloaded and local-pending voice
-     * notes: media/speech classification (the hardware volume rocker controls
-     * it), transient audio focus, and the FILE-DESCRIPTOR data source — the
-     * media server is a different uid and can't traverse the app's private
-     * cache dir, so a path source hits "Permission denied" on the LP3.
-     * The file is deleted on stop/failure (see
-     * [stopAudioPlayback]). @return (playing, error).
+     * Playback tail shared by downloaded and local-pending voice notes:
+     * hands the file to the SDK player (speech usage → media volume/focus,
+     * the system volume panel controls it). The player is created on main and
+     * ExoPlayer demands same-thread access, so the controls hop to Main.
+     * @return (playing, error).
      */
-    private fun playLocalAudioFile(
-        ctx: SealedLightContext,
+    private suspend fun playLocalAudioFile(
         roomId: String,
         eventId: String,
         tmp: java.io.File,
         successDetail: String,
         failureDetail: String,
     ): Pair<Boolean, String?> {
-        // MediaPlayer hands the file to the media server (a different uid) —
-        // an app-private 600 file gets "Permission denied" on the real LP3
-        // (the emulator's in-process media stack hid this).
-        tmp.setReadable(true, false)
-        val player = android.media.MediaPlayer()
-        // Explicit media/speech classification + transient focus: playback
-        // follows the media volume (the hardware rocker controls it) and stops
-        // on focus loss — the default attributes let some builds route voice
-        // notes to a stream the volume buttons don't touch.
-        val mediaAttributes = android.media.AudioAttributes.Builder()
-            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
-            .build()
-        player.setAudioAttributes(mediaAttributes)
-        player.setOnCompletionListener {
-            // Natural end: release the player but KEEP the audio focus, so the
-            // app we transiently paused (a podcast, music) stays paused — a
-            // finishing note must not resume it. Then
-            // auto-play the next voice note in the room when there is one
-            // immediately after.
-            val finishedId = playingAudioEventId
-            val finishedRoom = playingAudioRoomId
-            releaseFinishedPlayback()
-            if (finishedId != null && finishedRoom != null) {
-                scope.launch { autoPlayNextAudio(finishedRoom, finishedId) }
+        val player = audioPlayer ?: return false to "audio unavailable"
+        return withContext(Dispatchers.Main) {
+            try {
+                player.stop()
+                player.setSource(tmp)
+                player.play()
+                audioPlayerFile = tmp
+                playingAudioRoomId = roomId
+                playingAudioEventId = eventId
+                android.util.Log.d(TAG, "playVoiceNote: $successDetail")
+                true to null
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "playVoiceNote: play failed $failureDetail", e)
+                runCatching { player.stop() }
+                tmp.delete()
+                false to "playback failed"
             }
         }
-        player.setOnErrorListener { _, _, _ -> stopAudioPlayback(); true }
-    // No audio focus on the Tool Library build: the audioManager wrap isn't
-    // upstream. Other media keeps playing over voice notes.
-        runCatching {
-            // Pass the FILE DESCRIPTOR, not the path: the media server is a
-            // different uid and can't traverse the app's private cache dir —
-            // a path source hits "Permission denied" on the LP3 (verified:
-            // FileSource 'Failed to open file … (Permission
-            // denied)' — the app-private /data/user/0/<pkg> dir is
-            // drwx------, so setReadable on the file never helped; the
-            // recording preview plays fine because it hands over an fd).
-            // setDataSource(FileDescriptor) is the AOSP-blessed route for
-            // app-private files; the fd stays valid for the player's lifetime.
-            java.io.FileInputStream(tmp).use { input ->
-                player.setDataSource(input.fd)
-            }
-            player.prepare()
-            player.start()
-        }.onFailure { e ->
-            // Diagnosis hook for the LP3: the failing
-            // stage is MediaPlayer prepare/start — log what was actually
-            // handed to it (container, mime label, size, first bytes) so the
-            // next device test identifies the container MediaPlayer rejects.
-            android.util.Log.w(TAG, "playVoiceNote: play failed $failureDetail", e)
-            runCatching { player.release() }
-            tmp.delete()
-            return false to "playback failed"
-        }
-        audioPlayer = player
-        audioPlayerFile = tmp
-        playingAudioRoomId = roomId
-        playingAudioEventId = eventId
-        // Record the measured length — the idle row shows it for bridged notes
-        // whose m.audio event lacks info.duration (Signal).
-        player.duration.takeIf { it > 0 }?.let { voiceDurationMsByEvent[eventId] = it.toLong() }
-        android.util.Log.d(TAG, "playVoiceNote: $successDetail")
-        return true to null
     }
 
-    /**
-     * Natural-completion cleanup: release the player + file + state, but KEEP
-     * the audio focus held — the transient-focus pause must not bounce the
-     * other app (podcast/music) back on when a note ends.
-     * The focus is released by the next [stopAudioPlayback] (a new note, an
-     * explicit stop, or another app taking focus — the focus-loss listener
-     * calls [stopAudioPlayback]).
-     */
-    private fun releaseFinishedPlayback() {
-        stopAudioPlayback(releaseFocus = false)
+    /** Natural-completion cleanup: stop + drop the played file and state. */
+    private suspend fun releaseFinishedPlayback() {
+        stopAudioPlayback()
     }
 
     /**
@@ -6599,13 +6652,11 @@ object MatrixRepository {
     }
 
     /** Stops any in-flight voice-note playback and clears its state. */
-    private fun stopAudioPlayback(releaseFocus: Boolean = true) {
+    private suspend fun stopAudioPlayback() {
         playingAudioEventId = null
         pausedAudioEventId = null
         playingAudioRoomId = null
-        runCatching { audioPlayer?.stop() }
-        runCatching { audioPlayer?.release() }
-        audioPlayer = null
+        withContext(Dispatchers.Main) { runCatching { audioPlayer?.stop() } }
         audioPlayerFile?.delete()
         audioPlayerFile = null
     }

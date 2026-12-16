@@ -1,5 +1,6 @@
 package com.fenleon.chats.screens
 
+import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.fenleon.chats.ChatsMethods
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -63,7 +64,7 @@ import kotlinx.coroutines.launch
  * title shows the searched term in quotes while a query is active.
  * Tapping a row
  * opens that thread; back from the thread pops the contacts list too,
- * landing on the main list (the SearchScreen pattern).
+ * landing on the main list (the search pattern).
  */
 class ContactsViewModel(
     /** The chat list's active network filter (null = all networks). */
@@ -363,17 +364,16 @@ class ContactsScreen(
         // Title grammar: "Search All Contacts" from All, "Search
         // {Network} Contacts" inside a network; the
         // SEARCH button is now the search icon.
-        navigateTo(
-            screenFactory = {
-                FieldEditorScreen(
-                    it,
-                    if (network == null) "Search All Contacts" else "Search $network Contacts",
-                    viewModel.query.value,
-                    "SEARCH",
-                    submitIcon = LightIcons.SEARCH,
-                )
-            },
-        ) { result -> viewModel.query.value = result }
+        editText(
+            title = if (network == null) "Search All Contacts" else "Search $network Contacts",
+            text = viewModel.query.value,
+            submitLabel = "SEARCH",
+            submitIcon = LightIcons.SEARCH,
+        ) { result ->
+            val query = (result as? LightTextEditResult.Submitted)?.text?.trim()
+                ?: return@editText
+            viewModel.query.value = query
+        }
     }
 }
 

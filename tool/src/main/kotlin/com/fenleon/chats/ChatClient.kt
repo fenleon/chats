@@ -116,6 +116,7 @@ object ChatClient {
                 pendingSeed = page.pendingSeed,
                 audioPlayingEventId = MatrixRepository.audioPlayingEventId(),
                 audioPositionMs = MatrixRepository.audioPositionMs(),
+                canSend = MatrixRepository.canSendMessage(roomId),
             )
         }.onFailure {
             // A cancelled collector (screen hidden, superseded load) must not
@@ -257,6 +258,12 @@ object ChatClient {
         } catch (e: Exception) {
             null
         }
+
+    /** Hands the shared voice-note player the screen's SDK audio factory
+     *  (idempotent — the repository keeps one player per process). */
+    fun attachVoiceAudio(audio: com.thelightphone.sdk.audio.LightAudio) {
+        runCatching { MatrixRepository.attachVoiceAudio(audio) }
+    }
 
     /**
      * Toggles voice-note playback: plays [eventId], or stops

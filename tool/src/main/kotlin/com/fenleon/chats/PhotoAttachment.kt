@@ -471,6 +471,7 @@ internal fun resolveContextMenuActions(
     canUnsend: Boolean,
     reactionsOn: Boolean,
     ownReaction: String?,
+    canReply: Boolean = true,
 ): List<ContextMenuAction> = buildList {
     val isLocal = isLocalMessageId(messageId)
     val copyable = copyText.isNotBlank() && contentType !in MEDIA_TYPES
@@ -488,7 +489,7 @@ internal fun resolveContextMenuActions(
             if (reactionsOn && ownReaction == null) {
                 add(ContextMenuAction.LIKE)
             }
-            add(ContextMenuAction.REPLY)
+            if (canReply) add(ContextMenuAction.REPLY)
             if (reactionsOn) {
                 if (ownReaction == null) {
                     add(ContextMenuAction.REACT)

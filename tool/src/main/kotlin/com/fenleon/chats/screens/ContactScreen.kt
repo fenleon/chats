@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import com.fenleon.chats.ChatLabels
+import com.fenleon.chats.ChatSettings
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.ui.LightBarButton
@@ -117,8 +118,12 @@ class ContactScreen(
         val isPinned by pinned.collectAsState()
         val isArchived by archived.collectAsState()
         val labelAssignments by ChatLabels.assignments.collectAsState()
+        val showLabels by ChatSettings.showLabels.collectAsState()
         val label = labelAssignments[roomId]
-        LaunchedEffect(Unit) { ChatLabels.load(lightContext) }
+        LaunchedEffect(Unit) {
+            ChatSettings.load(lightContext)
+            ChatLabels.load(lightContext)
+        }
 
         LightTheme(colors = themeColors) {
             Column(
@@ -189,16 +194,19 @@ class ContactScreen(
                     // 2026-12-13). Unlabelled → LABEL opens the picker
                     // (ADD NEW / rename live there); labelled → UNLABEL
                     // clears it here (feedback 2026-12-13: no NO LABEL row).
-                    ToggleButton(
-                        if (label != null) "UNLABEL" else "LABEL",
-                        onClick = {
-                            if (label != null) {
-                                ChatLabels.assign(lightContext, roomId, null)
-                            } else {
-                                navigateTo(screenFactory = { LabelPickerScreen(it, roomId) })
-                            }
-                        },
-                    )
+                    // Hidden when Labels is turned off in Settings → Features.
+                    if (showLabels) {
+                        ToggleButton(
+                            if (label != null) "UNLABEL" else "LABEL",
+                            onClick = {
+                                if (label != null) {
+                                    ChatLabels.assign(lightContext, roomId, null)
+                                } else {
+                                    navigateTo(screenFactory = { LabelPickerScreen(it, roomId) })
+                                }
+                            },
+                        )
+                    }
                     ToggleButton(if (isMuted) "UNMUTE" else "MUTE", onToggleMute)
                     ToggleButton(if (isArchived) "UNARCHIVE" else "ARCHIVE", onToggleArchive)
                 }
