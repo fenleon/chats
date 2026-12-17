@@ -65,12 +65,18 @@ class MessageAlertsTest {
     }
 
     @Test
-    fun `the picker lists off first and off has no interval`() {
-        assertEquals(MessageCheckInterval.Off, MessageCheckInterval.entries.first())
-        assertEquals(listOf("Off", "15 minutes", "30 minutes", "1 hour"), MessageCheckInterval.entries.map { it.label })
-        assertEquals(MessageCheckInterval.Off, MessageCheckInterval.DEFAULT)
+    fun `the picker lists always on first and off has no interval`() {
+        assertEquals(MessageCheckInterval.AlwaysOn, MessageCheckInterval.entries.first())
+        assertEquals(
+            listOf("Always on", "15 minutes", "30 minutes", "1 hour", "Off"),
+            MessageCheckInterval.entries.map { it.label },
+        )
+        assertEquals(MessageCheckInterval.AlwaysOn, MessageCheckInterval.DEFAULT)
         assertNull(MessageCheckInterval.Off.duration)
+        assertNull(MessageCheckInterval.AlwaysOn.duration)
         assertEquals(15, MessageCheckInterval.fromStorage(15).minutes)
-        assertEquals(MessageCheckInterval.Off, MessageCheckInterval.fromStorage(null))
+        assertEquals(MessageCheckInterval.Off, MessageCheckInterval.fromStorage(0))
+        assertEquals(MessageCheckInterval.AlwaysOn, MessageCheckInterval.fromStorage(-1))
+        assertEquals(MessageCheckInterval.AlwaysOn, MessageCheckInterval.fromStorage(null))
     }
 }

@@ -178,10 +178,8 @@ class MessagesScreen(sealedActivity: SealedLightActivity) :
                                         screenFactory = { MessageCheckScreen(it, checkInterval) },
                                     ) { choice ->
                                         if (choice != null) {
-                                            val enabling = checkInterval == MessageCheckInterval.Off &&
-                                                choice != MessageCheckInterval.Off
                                             viewModel.setCheckInterval(lightContext, choice)
-                                            if (enabling &&
+                                            if (choice != MessageCheckInterval.Off &&
                                                 !lightContext.notifications.canPostNotifications()
                                             ) {
                                                 notificationPermission?.launch()

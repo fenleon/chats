@@ -246,9 +246,9 @@ fun ContextWindowOverlay(
     }
 }
 
-/** A COPY confirmation: a fullscreen black panel with "copied" centered for one
- *  second (LP3 feedback 2026-09-09; wording 2026-12-16) — replaces the system
- *  clipboard overlay on copy.
+/** A flash confirmation: a fullscreen black panel with [text] ("copied", or
+ *  "saved" from the photo viewer) centered for one second (LP3 feedback
+ *  2026-09-09; wording 2026-12-16) — replaces the system clipboard overlay.
  *  A tap dismisses it immediately. Mounted over the thread and the composer
  *  alike; both screens' COPY actions flip [visible]. The label wears the
  *  native overlay size — the raw Heading style, the volume-panel replica's
@@ -258,6 +258,7 @@ fun ContextWindowOverlay(
 fun CopyFlashOverlay(
     visible: Boolean,
     onDismiss: () -> Unit,
+    text: String = "copied",
 ) {
     if (!visible) return
     LaunchedEffect(Unit) {
@@ -272,7 +273,7 @@ fun CopyFlashOverlay(
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = "copied",
+            text = text,
             color = Color.White,
             style = LightThemeTokens.typography.heading,
         )

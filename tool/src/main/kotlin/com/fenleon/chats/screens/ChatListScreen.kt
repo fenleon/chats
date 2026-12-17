@@ -1,7 +1,11 @@
 package com.fenleon.chats.screens
 
+import android.Manifest
 import com.thelightphone.sdk.textentry.LightTextEditResult
 import com.fenleon.chats.ChatsMethods
+import com.fenleon.chats.MessageAlertStore
+import com.fenleon.chats.MessageCheckInterval
+import com.thelightphone.sdk.rememberPermissionRequestLauncher
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -35,7 +39,6 @@ import com.fenleon.chats.ChatClient
 import com.fenleon.chats.ChatLabels
 import com.fenleon.chats.ChatSettings
 import com.fenleon.chats.ListRefreshIndicator
-import com.fenleon.chats.MessageAlertStore
 import com.fenleon.chats.scheduleMessageCheck
 import com.fenleon.chats.RoomListRefreshTracker
 import com.fenleon.chats.Snapshots
@@ -100,6 +103,7 @@ class ChatListViewModel : LightViewModel<Unit>() {
      * view model once the room is loaded.
      */
     val openRoom = MutableStateFlow<ChatsMethods.GetRooms.Room?>(null)
+    private var pendingRoomId: String? = null
     /** Selected bridged-network label (Phase 7); null = all networks. */
     val networkFilter = MutableStateFlow<String?>(null)
     /** Selected custom label (Networks → labels); null = no label filter. */
@@ -206,6 +210,8 @@ class ChatListViewModel : LightViewModel<Unit>() {
         // Open-only sync driver: every activity resume re-fires the shown
         // screen's onScreenShow, so start here; the pause hook stops it.
         ChatClient.startSync()
+        screen.takeLaunchExtra("chats.notifyRoomId")?.let { pendingRoomId = it }
+        maybeOpenPendingRoom()
         // No thread is on screen here; let the companion notify again.
         viewModelScope.launch { ChatClient.setActiveRoom(null) }
         // The list only renders a slice (reveal-on-scroll); a restored position
@@ -258,6 +264,14 @@ class ChatListViewModel : LightViewModel<Unit>() {
     private fun stopPolling() {
         pollJob?.cancel()
         pollJob = null
+    }
+
+    /** A notification tap hands us a room id; open its thread once the room loads. */
+    private fun maybeOpenPendingRoom() {
+        val id = pendingRoomId ?: return
+        val room = rooms.value.firstOrNull { it.id == id } ?: return
+        pendingRoomId = null
+        openRoom.value = room
     }
 
     fun refresh(quiet: Boolean = false) {
@@ -314,6 +328,7 @@ class ChatListViewModel : LightViewModel<Unit>() {
                     // the account is still settling (see [showingSnapshotRooms]).
                     rooms.value = result
                 }
+                maybeOpenPendingRoom()
             } finally {
                 // A binder exception mid-fetch must not leave the list stuck on
                 // "Loading…" (same guard as the thread, feedback 2026-08-19).
@@ -405,11 +420,18 @@ class ChatListScreen(sealedActivity: SealedLightActivity) :
         LaunchedEffect(showLabels) {
             if (!showLabels) viewModel.labelFilter.value = null
         }
-        // Re-arm the alert check on every tool start: its schedule survives
-        // restarts, but the stored interval is the source of truth (Off
-        // cancels it), and a fresh login has none yet.
+        // Re-arm the background sync mode on every tool start: Always on
+        // starts the foreground service (and asks for the notification grant
+        // if missing), timed modes re-register the periodic check job.
+        val notificationPermission = rememberPermissionRequestLauncher(Manifest.permission.POST_NOTIFICATIONS)
         LaunchedEffect(Unit) {
-            scheduleMessageCheck(lightContext, MessageAlertStore(lightContext.dataStore).interval.first())
+            val interval = MessageAlertStore(lightContext.dataStore).interval.first()
+            scheduleMessageCheck(lightContext, interval)
+            if (interval != MessageCheckInterval.Off &&
+                !lightContext.notifications.canPostNotifications()
+            ) {
+                notificationPermission?.launch()
+            }
         }
         // The saved position seeds the list state directly. The ViewModel keeps the position across
         // navigation (the composition is disposed on navigate), so a fresh

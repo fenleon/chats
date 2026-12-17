@@ -226,10 +226,10 @@ internal fun retryableOutboxError(error: RoomOutboxMessage.SendError?): Boolean 
 /**
  * The Chats Matrix core. Owns the [MatrixClient] lifecycle — login, session
  * restore from the Room store, logout — and exposes snapshot queries for the
- * tool (rooms, messages, send, read, typing). Open-only sync (Rung 1): the
- * loop runs while the tool is foreground ([startSync], driven by the tool
- * activity's resume/pause via ServerBootstrapProvider) and stops when it
- * backgrounds — no FGS, no push, no notifications.
+ * tool (rooms, messages, send, read, typing). The sync loop runs while the
+ * tool is foreground ([startSync]/[stopSync]) and, in the dev line's
+ * "Always on" mode, also in the background under the SDK foreground service
+ * with ntfy push wake-ups and keyed per-room notifications.
  */
 object MatrixRepository {
 
@@ -249,7 +249,7 @@ object MatrixRepository {
      * SharedPreferences file is not possible without a Context — pre-0.19.3
      * test installs sign in again.
      */
-    private fun SealedLightContext.chatsPrefs(): ChatsPrefs {
+    internal fun SealedLightContext.chatsPrefs(): ChatsPrefs {
         val file = java.io.File(filesDir, "$PREFS.properties")
         return chatsPrefsByPath.getOrPut(file.absolutePath) { ChatsPrefs(file) }
     }
@@ -333,6 +333,15 @@ object MatrixRepository {
             val LOCK = Any()
         }
     }
+    /** PushChannel prefs access (PushChannel lives outside this object and
+     *  cannot call the member [chatsPrefs] extension). */
+    internal fun pushPref(ctx: SealedLightContext, key: String, def: String? = null): String? =
+        ctx.chatsPrefs().getString(key, def)
+
+    internal fun setPushPref(ctx: SealedLightContext, key: String, value: String?) {
+        ctx.chatsPrefs().edit().putString(key, value).apply()
+    }
+
     private const val KEY_HOMESERVER = "homeserver"
     private const val KEY_USER_ID = "user_id"
     private const val KEY_ACCESS_TOKEN = "access_token"
@@ -364,6 +373,9 @@ object MatrixRepository {
     private const val KEY_LAST_SYNC_OK_MS = "last_sync_ok_ms"
     private const val KEY_SYNC_FAILURES = "sync_failures"
     private const val KEY_LAST_READ_PREFIX = "last_read_"
+    private const val KEY_LAST_NOTIFIED_PREFIX = "last_notified_"
+    internal const val NOTIFY_ROOM_EXTRA = "chats.notifyRoomId"
+    internal const val SYNC_PENDING_KEY = "sync_pending"
     /** Set while a verification swap hasn't confirmed its full initial sync;
      *  the next client start then re-syncs from scratch ([migrateSyncFilterIfNeeded]). */
     private const val KEY_FULL_RESYNC_PENDING = "full_resync_pending"
@@ -691,14 +703,30 @@ object MatrixRepository {
     private val restoreMutex = kotlinx.coroutines.sync.Mutex()
 
     /**
-     * Open-only sync (Rung 1): true while the tool is foreground. Set by
-     * [startSync] (the tool activity's resume, wired in ServerBootstrapProvider)
-     * and cleared by [stopSync] (its pause). Background sync machinery — the
-     * FGS, slow-sync rounds, push wakes — is gone; when this is false nothing
-     * syncs.
+     * True while a sync loop should run: the tool is foreground ([startSync])
+     * or "Always on" background sync is enabled ([setAlwaysOnSync]).
      */
     @Volatile
     private var syncWanted = false
+
+    /** True while the tool's activity/screens are foreground. */
+    @Volatile
+    private var toolForeground = false
+
+    /**
+     * "Always on" background sync: the SDK background-sync service keeps the
+     * process alive, the sync loop keeps running while the tool is closed, and
+     * push wake-ups are subscribed.
+     */
+    @Volatile
+    private var alwaysOnSync = false
+
+    val isAlwaysOnSync: Boolean get() = alwaysOnSync
+
+    /** Debounced push-wake sync job (see [onPushDelivered]). */
+    private var pushWakeJob: Job? = null
+    @Volatile
+    private var lastPushWakeSyncAtMs = 0L
 
     /**
      * The sync arm: a short-lived job that calls
@@ -867,20 +895,27 @@ object MatrixRepository {
      * session first if needed. Idempotent.
      */
     fun startSync() {
+        toolForeground = true
         syncWanted = true
-        // The user is looking at the tool: the alert's asterisk has done its job.
+        // The user is looking at the tool: the notifications have done their job.
         lightContext?.let(::clearMessageAlert)
         scope.launch {
             val c = client ?: ensureClient() ?: return@launch
-            if (syncWanted) startSyncLoop()
+            if (syncWanted) {
+                startSyncLoop()
+                if (alwaysOnSync) lightContext?.let { PushChannel.start(it, c) }
+            }
         }
     }
 
     /**
-     * Stops the open-only sync loop (the tool activity paused): the long-poll
-     * ends and the process goes quiet — no FGS holds it alive anymore.
+     * Stops the open-only sync loop when the tool activity pauses — unless
+     * "Always on" background sync is enabled, in which case the loop and push
+     * subscription keep running in the SDK's foreground service.
      */
     fun stopSync() {
+        toolForeground = false
+        if (alwaysOnSync) return
         syncWanted = false
         val c = client ?: return
         scope.launch {
@@ -888,7 +923,39 @@ object MatrixRepository {
             inProcessSyncJob?.cancel()
             inProcessSyncJob = null
             inProcessSyncRunning = false
+            PushChannel.stop()
             Diagnostics.record("sync stopped (tool closed)")
+        }
+    }
+
+    /**
+     * Enables/disables "Always on" background sync: keeps the sync loop and
+     * push wake-ups running while the tool is closed. The caller owns the SDK
+     * background-sync foreground service lifecycle.
+     */
+    fun setAlwaysOnSync(enabled: Boolean) {
+        alwaysOnSync = enabled
+        if (enabled) {
+            syncWanted = true
+            scope.launch {
+                val c = client ?: ensureClient() ?: return@launch
+                if (alwaysOnSync) {
+                    startSyncLoop()
+                    lightContext?.let { PushChannel.start(it, c) }
+                }
+            }
+        } else {
+            PushChannel.stop()
+            if (!toolForeground) {
+                syncWanted = false
+                val c = client ?: return
+                scope.launch {
+                    runCatching { c.stopSync() }
+                    inProcessSyncJob?.cancel()
+                    inProcessSyncJob = null
+                    inProcessSyncRunning = false
+                }
+            }
         }
     }
 
@@ -910,6 +977,9 @@ object MatrixRepository {
                 offlinePublishJob?.cancel() // a healthy round cancels a pending offline publish
                 setConnectionState(ChatConnectionState.Syncing)
                 recordSyncRoundOk()
+                lightContext?.notifications?.let { n ->
+                    runCatching { n.cancelNotification(SYNC_PENDING_KEY) }
+                }
             }
             .onFailure {
                 recordSyncRoundFailed()
@@ -974,7 +1044,7 @@ object MatrixRepository {
     /** Whether a tool screen is showing (the open-only sync arm). The alert
      *  check stands down while it is: the user is already looking at the
      *  conversation the check would ring for. */
-    val isToolOpen: Boolean get() = syncWanted
+    val isToolOpen: Boolean get() = toolForeground
 
     /** One sync round for the alert-check job — never arms the long-poll. */
     suspend fun backgroundCheckRound(): Result<Unit> {
@@ -996,6 +1066,62 @@ object MatrixRepository {
             .filter { it.id in roomIds && it.unreadCount > 0 }
             .map { it.id }
             .toSet()
+    }
+
+    /** Candidates for the timed background check, with the row data the
+     *  keyed notification needs (title/preview/unread count). */
+    suspend fun alertRooms(watermark: Long): List<ChatsMethods.GetRooms.Room> =
+        getRooms().filter { it.unreadCount > 0 && !it.muted && it.lastTimestampMs > watermark }
+
+    /**
+     * A push notification arrived over SSE: wake one sync round so the new
+     * message is ingested and the notification watcher posts it. Real-message
+     * pushes are trailing-edge debounced; counts-only pushes are rate-limited.
+     */
+    suspend fun onPushDelivered(
+        countsOnly: Boolean = false,
+        eventId: String? = null,
+        roomId: String? = null,
+    ) {
+        val c = client ?: return
+        if (countsOnly) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastPushWakeSyncAtMs < 15_000L) return
+            runPushWake(c)
+            return
+        }
+        pushWakeJob?.cancel()
+        pushWakeJob = scope.launch {
+            delay(300)
+            if (client !== c) return@launch
+            runPushWake(c)
+        }
+    }
+
+    private suspend fun runPushWake(c: MatrixClient) {
+        var ok = false
+        for (attempt in 0 until 3) {
+            val result = timedSyncOnce(c, if (attempt == 0) "push" else "push-retry")
+            if (result.isSuccess) {
+                ok = true
+                break
+            }
+            if (attempt < 2) delay(1_000L * (attempt + 1))
+        }
+        lastPushWakeSyncAtMs = android.os.SystemClock.elapsedRealtime()
+        if (!ok) {
+            lightContext?.notifications?.let { n ->
+                runCatching {
+                    n.postNotification(
+                        key = SYNC_PENDING_KEY,
+                        title = "Messages",
+                        text = "Checking for messages failed — will retry",
+                        silent = true,
+                    )
+                }
+            }
+        }
+        wakeRoomList()
     }
 
     /**
@@ -1066,6 +1192,7 @@ object MatrixRepository {
             runCatching { c.startSync(Presence.OFFLINE) }
                 .onFailure { android.util.Log.w(TAG, "sync failed to arm: ${it.message}") }
         }
+        if (alwaysOnSync) lightContext?.let { PushChannel.start(it, c) }
         android.util.Log.d(TAG, "sync loop armed for ${c.userId.full}")
     }
 
@@ -1078,8 +1205,10 @@ object MatrixRepository {
      */
     private suspend fun stopPreviousSession() {
         stopProjectionSession()
+        PushChannel.stop()
         client?.let { old ->
             runCatching { old.stopSync() }
+            lightContext?.let { runCatching { PushChannel.unregister(it, old) } }
             client = null
         }
         inProcessSyncJob?.cancel()
@@ -2312,6 +2441,9 @@ object MatrixRepository {
         // No session, no background checks: stop the alert job with the account.
         runCatching { LightWork.cancel(ctx, CHECK_JOB_KEY) }
         clearMessageAlert(ctx)
+        PushChannel.stop()
+        runCatching { client?.let { PushChannel.unregister(ctx, it) } }
+        runCatching { ctx.backgroundSync.stop() }
         initMutex.withLock {
             manualLogout = true
             val old = client
@@ -2526,7 +2658,7 @@ object MatrixRepository {
     fun deliveryHealth(): DeliveryHealth = DeliveryHealth(
         lastSuccessfulRoundAtMs = lastSyncOkAtMs,
         consecutiveFailures = consecutiveSyncFailures,
-        pushConnected = false, // push machinery removed (Rung 1)
+        pushConnected = PushChannel.isConnected,
     )
 
     data class DeliveryHealth(
@@ -7424,6 +7556,7 @@ object MatrixRepository {
             return
         }
         recordReadMarker(roomId, markerId)
+        runCatching { lightContext?.notifications?.cancelNotification(roomId) }
         projectionMarkRead(roomId)
         if (atHead) {
             // Optimistically clear the room's unread in the served list — the
@@ -7675,6 +7808,7 @@ object MatrixRepository {
         // end the resolver's idle sleep so its next pass publishes promptly
         // instead of waiting out the screen-off 60 s breather.
         if (roomId == null) wakeRoomList()
+        if (roomId != null) lightContext?.notifications?.let { runCatching { it.cancelNotification(roomId) } }
     }
 
     /** Screen truth for the speculative-work gates. */
@@ -7682,6 +7816,15 @@ object MatrixRepository {
     // Resolver passes are event-driven, so this only spaces the fallback
     // passes; revisit if list staleness shows up on the LP3.
     private fun isScreenInteractive(): Boolean = false
+
+    /** Last event id the notification watcher alerted for [roomKey], persisted
+     *  across process restarts; null = nothing alerted yet. */
+    private fun lastNotifiedEventId(roomKey: String): String? =
+        lightContext?.chatsPrefs()?.getString(KEY_LAST_NOTIFIED_PREFIX + roomKey, null)
+
+    private fun recordNotifiedEvent(roomKey: String, eventId: String) {
+        lightContext?.chatsPrefs()?.edit()?.putString(KEY_LAST_NOTIFIED_PREFIX + roomKey, eventId)?.apply()
+    }
 
     /** Read marker this device last sent for [roomKey] ([markRead]), persisted
      *  across process restarts. The background sync filter drops m.receipt
@@ -7886,8 +8029,9 @@ object MatrixRepository {
                                             val proj = projectionRow(c, key)
                                             val projHead = proj?.lastRealEventId
                                             if (proj != null && projHead != null) {
+                                                val alreadyAlerted = lastNotifiedEventId(key) == projHead
                                                 val readHere = lastReadMarkerId(key) == projHead
-                                                if (proj.unreadCount > 0 && !readHere) {
+                                                if (proj.unreadCount > 0 && !alreadyAlerted && !readHere) {
                                                     android.util.Log.d(
                                                         TAG,
                                                         "notification watcher: $key registered with unread newest " +
@@ -8003,6 +8147,78 @@ object MatrixRepository {
         // revision so the open thread re-serves immediately (the store page
         // the ingest writer wrote is already there or lands with its bump).
         bumpMessagePageRevision(roomId.full)
+        // Only "Always on" sync posts live per-event notifications; timed
+        // background checks post keyed notifications from MessageAlerts.
+        if (!alwaysOnSync) return
+        val ctx = lightContext ?: return
+        if (!runCatching { ctx.notifications.canPostNotifications() }.getOrDefault(false)) return
+        if (activeRoomId == roomId.full) return
+        if (room.membership != Membership.JOIN) return
+        if (flags?.muted == true) {
+            android.util.Log.d(TAG, "notifyForEvent: skipping muted room $roomId")
+            return
+        }
+        if (flags == null && isRoomMutedByPushRule(c, roomId.full)) {
+            android.util.Log.d(TAG, "notifyForEvent: skipping muted (cold-cache read) room $roomId")
+            return
+        }
+        val te = withTimeoutOrNull(ROOM_BUDGET_MS) {
+            c.room.getTimelineEvent(roomId, EventId(eventId)).filterNotNull().firstOrNull {
+                it.content?.getOrNull() != null || it.event.content !is EncryptedMessageEventContent
+            }
+        } ?: return
+        @OptIn(MSC4354::class)
+        val evaluationEvent =
+            te.content?.getOrNull()?.let { te.event.mergeContentOrNull(it) } ?: te.event
+        val suppressed = try {
+            val allRules = c.di.get<GlobalAccountDataStore>(GlobalAccountDataStore::class)
+                .get(PushRulesEventContent::class).first()?.content?.global?.toList().orEmpty()
+            SyncHealth.shouldSuppress(
+                c.di.get<EvaluatePushRules>(EvaluatePushRules::class)(evaluationEvent, allRules),
+            )
+        } catch (e: Exception) {
+            android.util.Log.d(TAG, "notifyForEvent: push-rule evaluation failed (${e::class.simpleName}) — not suppressing")
+            false
+        }
+        if (suppressed) {
+            android.util.Log.d(TAG, "notifyForEvent: skipping push-rule-suppressed event $eventId in $roomId")
+            return
+        }
+        if (isReplaceEdit(te)) return
+        if (te.event.originTimestamp > System.currentTimeMillis() + UNREAD_FUTURE_SKEW_MS) return
+        // Flood detection only applies to bridged events with a transaction id;
+        // its context read must never hold the notification for the full 15s
+        // message budget — fail open when the context isn't ready quickly.
+        if (txnIdOf(te) != null) {
+            val floodContext = withTimeoutOrNull(FLOOD_CHECK_BUDGET_MS) { ghostContext(c, roomId) }
+            if (floodContext != null && isFloodGhost(te, floodContext)) return
+        }
+        if (te.event.sender == c.userId) return
+        val resolved = te.content?.getOrNull()
+        val isMessage = resolved is RoomMessageEventContent ||
+            (resolved == null && te.event.content is EncryptedMessageEventContent)
+        if (!isMessage) return
+        val preview = previewText(te) ?: return
+        val name = resolveRoomName(c, roomId, room)
+        val text = if (room.isDirect || (room.joinedMemberCount ?: 0L) <= 2L) {
+            preview
+        } else {
+            "${senderNameOf(c, roomId, te.event.sender)}: $preview"
+        }
+        val unread = projectionRow(c, roomId.full)?.unreadCount
+            ?: (serverUnreadCounts[roomId.full]?.toLong() ?: 0L)
+        runCatching {
+            ctx.notifications.postNotification(
+                key = roomId.full,
+                title = name,
+                text = text,
+                extras = mapOf(NOTIFY_ROOM_EXTRA to roomId.full),
+                number = unread.toInt(),
+            )
+        }.onSuccess {
+            android.util.Log.i(TAG, "notification posted for ${Diagnostics.short(roomId.full)} unread=$unread")
+        }.onFailure { android.util.Log.w(TAG, "notifyForEvent: post failed: ${it.message}") }
+        recordNotifiedEvent(roomId.full, eventId)
     }
 
     // --- Room-list cache ------------------------------------------
@@ -12035,6 +12251,8 @@ object MatrixRepository {
      *  change within seconds, so a message burst reuses the walk instead of
      *  re-reading 250 events per event. */
     private const val FLOOD_CONTEXT_TTL_MS = 10_000L
+    /** Cap on the flood-context read in the notification path (fail open). */
+    private const val FLOOD_CHECK_BUDGET_MS = 1_500L
     /** Rebuild the network map at most this often (space membership is stable). */
     private const val NETWORK_MAP_TTL_MS = 300_000L
     /** Retry cadence after a budget-truncated network map (see [networkByRoom]). */
@@ -12119,6 +12337,7 @@ object MatrixRepository {
      *  unaffected: a session arriving mid-park decrypts the room fresh. */
     private const val DECRYPT_RESTORE_COOLDOWN_MS = 14_400_000L
     private const val DECRYPT_WAIT_MS = 3_000L
+    private const val UNREAD_FUTURE_SKEW_MS = 300_000L
 
     /** Missing-row repair bounds: how many recently-active rooms and how deep
      *  into each room's timeline one attach re-ingests, and the settle delay

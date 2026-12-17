@@ -28,37 +28,38 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 
 /*
- * Message alerts: while the tool is closed a periodic job restores the
- * session, runs ONE sync round (the long-poll stays open-only), and rings when
- * a chat that may alert got a message newer than the last ring. The
- * notification carries no content — fixed title, empty text — and LightOS's
- * asterisk marks the tool while it is up. Opening any Messages screen clears it.
+ * Background sync modes: "Always on" (default) runs the SDK foreground sync
+ * service (continuous sync + push wake-ups + live per-event notifications);
+ * the timed modes restore the session in a periodic job, run ONE sync round,
+ * and post a keyed notification per room with something new. "Off" cancels both.
+ * Opening any Messages screen clears the notifications.
  *
  * Ported from zachmueller/light-chats (MessageAlerts.kt, 2026-12-10), adapted
- * to the Rung-1 single-module tool: no companion RPC, the repository is
- * in-process and the tool-open state is the repository's sync arm.
+ * to the single-module tool: the repository is in-process and the tool-open
+ * state is the repository's foreground flag.
  */
 
 private const val TAG = "MessageAlerts"
 
-/** The notification's only text: never message content (see the file comment). */
+/** Fallback title when a room has no resolved name. */
 private const val ALERT_TITLE = "Messages"
 
 const val CHECK_JOB_KEY = "check-messages"
 
 /** "Background sync": how often the background job looks for new messages. */
 enum class MessageCheckInterval(val minutes: Int, val label: String) {
-    // Declaration order is the picker's row order: Off first.
-    Off(0, "Off"),
+    // Declaration order is the picker's row order: Always on first.
+    AlwaysOn(-1, "Always on"),
     FifteenMinutes(15, "15 minutes"),
     ThirtyMinutes(30, "30 minutes"),
-    OneHour(60, "1 hour");
+    OneHour(60, "1 hour"),
+    Off(0, "Off");
 
-    /** The job's repeat interval, or null when Off. */
+    /** The timed job's repeat interval, or null for Always on / Off. */
     val duration: Duration? get() = if (minutes > 0) minutes.minutes else null
 
     companion object {
-        val DEFAULT = Off
+        val DEFAULT = AlwaysOn
         fun fromStorage(minutes: Int?) = entries.firstOrNull { it.minutes == minutes } ?: DEFAULT
     }
 }
@@ -171,8 +172,23 @@ object MessageCheckSetting {
     }
 }
 
-/** (Re)registers the check job at [interval], or cancels it when Off. */
+/**
+ * Applies the background sync mode: Always on starts the SDK foreground sync
+ * service (continuous sync + push wake-ups), the timed modes use the periodic
+ * check job, Off cancels both.
+ */
 fun scheduleMessageCheck(context: SealedLightContext, interval: MessageCheckInterval) {
+    if (interval == MessageCheckInterval.AlwaysOn) {
+        runCatching { LightWork.cancel(context, CHECK_JOB_KEY) }
+            .onFailure { Log.w(TAG, "couldn't cancel the message check", it) }
+        MatrixRepository.setAlwaysOnSync(true)
+        runCatching { context.backgroundSync.start("Messages", "Syncing messages") }
+            .onFailure { Log.w(TAG, "couldn't start background sync", it) }
+        return
+    }
+    runCatching { context.backgroundSync.stop() }
+        .onFailure { Log.w(TAG, "couldn't stop background sync", it) }
+    MatrixRepository.setAlwaysOnSync(false)
     val duration = interval.duration
     runCatching {
         if (duration == null) LightWork.cancel(context, CHECK_JOB_KEY)
@@ -180,9 +196,9 @@ fun scheduleMessageCheck(context: SealedLightContext, interval: MessageCheckInte
     }.onFailure { Log.w(TAG, "couldn't schedule the message check", it) }
 }
 
-/** Clears the asterisk (the tool is open, or nothing is left to look at). */
+/** Clears notifications (the tool is open, or nothing is left to look at). */
 fun clearMessageAlert(context: SealedLightContext) {
-    runCatching { context.notifications.cancel() }.onFailure { Log.w(TAG, "couldn't clear the notification", it) }
+    runCatching { context.notifications.cancelAllNotifications() }.onFailure { Log.w(TAG, "couldn't clear notifications", it) }
 }
 
 // the job and the screens' open hook run in one process: one state change at a time
@@ -199,6 +215,8 @@ val checkMessagesJob: LightJobHandler = { ctx, _ ->
     when {
         store.interval.first() == MessageCheckInterval.Off ->
             LightJobResult.Success(emptyMap(), null, "off")
+        store.interval.first() == MessageCheckInterval.AlwaysOn ->
+            LightJobResult.Success(emptyMap(), null, "always on")
         MatrixRepository.isToolOpen ->
             LightJobResult.Success(emptyMap(), null, "on screen")
         else -> {
@@ -228,14 +246,20 @@ private suspend fun deliver(ctx: SealedLightContext, store: MessageAlertStore): 
         store.setState(AlertState(now, emptyMap()))
         return "first run"
     }
-    val candidates = MatrixRepository.alertCandidates(state.watermark)
+    val rooms = MatrixRepository.alertRooms(state.watermark)
+    val candidates = rooms.associate { it.id to it.lastTimestampMs }
     val stillUnread = MatrixRepository.stillUnread(state.rung.keys)
     val decision = decideAlert(state, candidates, stillUnread, now)
-    // opened while this check ran: the open tool owns the asterisk (and moves the watermark on leaving)
+    // opened while this check ran: the open tool owns notifications (and moves the watermark on leaving)
     if (MatrixRepository.isToolOpen) return "opened meanwhile"
     store.setState(decision.next)
     return when {
-        decision.ring -> if (ring(ctx)) "rang" else "couldn't ring"
+        decision.ring -> {
+            val fresh = candidates.filter { (room, ts) ->
+                ts > state.watermark && state.rung[room] != ts
+            }.keys
+            if (ring(ctx, rooms.filter { it.id in fresh })) "rang" else "couldn't ring"
+        }
         decision.clearAsterisk -> {
             clearMessageAlert(ctx)
             "cleared (read elsewhere)"
@@ -247,12 +271,23 @@ private suspend fun deliver(ctx: SealedLightContext, store: MessageAlertStore): 
 // POST_NOTIFICATIONS is declared in lighttool.toml; without the grant Android drops the post,
 // so the check stays silent rather than failing the job.
 @SuppressLint("MissingPermission")
-private fun ring(ctx: SealedLightContext): Boolean {
+private fun ring(ctx: SealedLightContext, rooms: List<ChatsMethods.GetRooms.Room>): Boolean {
     if (!runCatching { ctx.notifications.canPostNotifications() }.getOrDefault(false)) {
         Log.d(TAG, "ring skipped: notifications not enabled")
         return false
     }
-    return runCatching { ctx.notifications.post(ALERT_TITLE, "") }
-        .onFailure { Log.w(TAG, "couldn't ring", it) }
-        .isSuccess
+    var posted = false
+    for (room in rooms) {
+        val ok = runCatching {
+            ctx.notifications.postNotification(
+                key = room.id,
+                title = room.name.ifBlank { ALERT_TITLE },
+                text = room.lastMessage,
+                extras = mapOf(MatrixRepository.NOTIFY_ROOM_EXTRA to room.id),
+                number = room.unreadCount.toInt(),
+            )
+        }.onFailure { Log.w(TAG, "couldn't ring", it) }.isSuccess
+        posted = posted || ok
+    }
+    return posted
 }

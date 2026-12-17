@@ -6,6 +6,7 @@ import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -30,6 +32,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,12 +51,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.Size
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import com.fenleon.chats.ChatClient
 import com.fenleon.chats.ChatSettings
 import com.thelightphone.sdk.SealedLightActivity
 import com.thelightphone.sdk.SimpleLightScreen
 import com.thelightphone.sdk.ui.LightBarButton
+import com.thelightphone.sdk.ui.LightBottomBar
 import com.thelightphone.sdk.ui.LightIcons
 import com.thelightphone.sdk.ui.LightTheme
 import com.thelightphone.sdk.ui.LightThemeController
@@ -62,7 +69,6 @@ import com.thelightphone.sdk.ui.LightTextVariant
 import com.thelightphone.sdk.ui.LightThemeTokens
 import com.thelightphone.sdk.ui.LightTopBar
 import com.thelightphone.sdk.ui.LightTopBarCenter
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -105,6 +111,10 @@ class FullscreenImageScreen(
         // Tap toggles between the framed view (bars showing) and the
         // photo-only fullscreen.
         var immersive by remember { mutableStateOf(false) }
+        var currentBytes by remember { mutableStateOf<ByteArray?>(null) }
+        var saving by remember { mutableStateOf(false) }
+        var saved by remember { mutableStateOf<Boolean?>(null) }
+        val scope = rememberCoroutineScope()
 
         LightTheme(colors = themeColors) {
             Box(
@@ -153,6 +163,7 @@ class FullscreenImageScreen(
                                     allowMobile = allowMobile,
                                     zoomEnabled = immersive,
                                     onTap = { immersive = !immersive },
+                                    onBytes = { currentBytes = it },
                                     onSwipe = { next ->
                                         index = (index + if (next) 1 else -1)
                                             .coerceIn(0, pages.lastIndex)
@@ -161,7 +172,49 @@ class FullscreenImageScreen(
                             }
                         }
                     }
+                    if (!immersive) {
+                        LightBottomBar(
+                            modifier = Modifier.navigationBarsPadding(),
+                            items = listOf(
+                                if (pages.getOrNull(index)?.video == true) {
+                                    null
+                                } else {
+                                    LightBarButton.Text(
+                                        text = "SAVE",
+                                        enabled = currentBytes != null && !saving,
+                                        onClick = {
+                                            val bytes = currentBytes
+                                            if (bytes != null && !saving) {
+                                                saving = true
+                                                scope.launch {
+                                                    val gif = isGif(bytes)
+                                                    val name = withContext(Dispatchers.IO) {
+                                                        val extension = if (gif) "gif" else "jpg"
+                                                        val mime = if (gif) "image/gif" else "image/jpeg"
+                                                        lightContext.saveToMediaStore(
+                                                            collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                                                            displayName = "chats-${System.currentTimeMillis()}.$extension",
+                                                            mimeType = mime,
+                                                            relativePath = "Pictures/Chats",
+                                                            bytes = bytes,
+                                                        )
+                                                    }
+                                                    saved = name != null
+                                                    saving = false
+                                                }
+                                            }
+                                        },
+                                    )
+                                },
+                            ),
+                        )
+                    }
                 }
+                CopyFlashOverlay(
+                    visible = saved != null,
+                    onDismiss = { saved = null },
+                    text = if (saved == false) "couldn't save" else "saved",
+                )
             }
         }
     }
@@ -180,6 +233,7 @@ private fun PhotoPageContent(
     /** Pinch zoom is a fullscreen-only gesture (tap to enter it). */
     zoomEnabled: Boolean,
     onTap: () -> Unit,
+    onBytes: (ByteArray?) -> Unit,
     onSwipe: (next: Boolean) -> Unit,
 ) {
     // Seed from the row's shared cache so the first frame paints immediately;
@@ -187,6 +241,7 @@ private fun PhotoPageContent(
     var bytes by remember(page.eventId) {
         mutableStateOf(page.bytes ?: caches.media[page.eventId])
     }
+    LaunchedEffect(bytes) { onBytes(bytes) }
     LaunchedEffect(page.eventId, allowMobile) {
         if (bytes == null) {
             val loaded = withContext(Dispatchers.IO) {

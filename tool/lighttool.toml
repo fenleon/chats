@@ -1,15 +1,15 @@
 [tool]
 id = "com.fenleon.chats"
-label = "Chats"
-versionCode = 89
-versionName = "0.23.2"
+label = "Chats dev"
+versionCode = 90
+versionName = "0.24.0"
 # ACCESS_NETWORK_STATE: the repository paces sync/media work off the live
 # connection state (LightConnectivity).
 permissions = ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.POST_NOTIFICATIONS", "android.permission.RECORD_AUDIO", "android.permission.READ_MEDIA_IMAGES"]
 # Cleartext for LAN/self-hosted homeservers (10.x/192.168.x).
 # detached-audio: voice-note playback through the SDK's MediaSessionService,
 # so LightOS sees the playing session and its native volume panel controls it.
-capabilities = ["cleartext-http", "detached-audio"]
+capabilities = ["cleartext-http", "detached-audio", "background-sync"]
 # Rung-1 fold (2026-10): no embedded server/companion — the tool talks to
 # LightOS (com.lightos) directly; the Matrix stack runs in-process and its
 # Trixnity Room store wants the larger heap.
