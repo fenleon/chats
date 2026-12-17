@@ -1,8 +1,8 @@
 [tool]
 id = "com.fenleon.chats"
 label = "Chats"
-versionCode = 88
-versionName = "0.23.1"
+versionCode = 89
+versionName = "0.23.2"
 # ACCESS_NETWORK_STATE: the repository paces sync/media work off the live
 # connection state (LightConnectivity).
 permissions = ["android.permission.INTERNET", "android.permission.ACCESS_NETWORK_STATE", "android.permission.POST_NOTIFICATIONS", "android.permission.RECORD_AUDIO", "android.permission.READ_MEDIA_IMAGES"]
