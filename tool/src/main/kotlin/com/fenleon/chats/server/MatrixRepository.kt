@@ -339,6 +339,7 @@ object MatrixRepository {
     private const val KEY_LOGIN_MODE = "login_mode"
     private const val KEY_BEEPER_REQUEST_ID = "beeper_request_id"
     private const val KEY_MEDIA_EDIT_HEAL_DONE = "threadstore_media_edit_heal_done"
+    private const val KEY_REPLY_TARGET_HEAL_DONE = "threadstore_reply_target_heal_done"
     /** When the one-shot megolm restore scan last ran (daily gate, 2026-08-15). */
     private const val KEY_RESTORE_LAST_RUN_MS = "restore_last_run_ms"
     /** True when a full restore crawl completed. Persisted so the
@@ -3655,11 +3656,23 @@ object MatrixRepository {
         matrixRoomId: RoomId,
         replyTargetId: String,
     ): Pair<String?, String?> {
-        val target = withTimeoutOrNull(ROOM_BUDGET_MS) {
-            c.room.getTimelineEvent(matrixRoomId, EventId(replyTargetId)).firstOrNull()
-        } ?: return null to null
+        val target = replyTargetEvent(c, matrixRoomId, replyTargetId) ?: return null to null
         return senderNameOf(c, matrixRoomId, target.event.sender) to
             replyExcerptFor(resolvedContentOf(target) as? RoomMessageEventContent)
+    }
+
+    /** Stored reply-target event without Trixnity's edit aggregation: a
+     *  Beeper-wrap FLOE edit makes that aggregation emit Failure(NoContent),
+     *  which blanked the reply excerpt header after the echo replaced the
+     *  optimistic row (LP3 feedback 2026-12-17). */
+    private suspend fun replyTargetEvent(
+        c: MatrixClient,
+        matrixRoomId: RoomId,
+        eventId: String,
+    ): TimelineEvent? = withTimeoutOrNull(ROOM_BUDGET_MS) {
+        c.room.getTimelineEvent(matrixRoomId, EventId(eventId)) {
+            allowReplaceContent = false
+        }.firstOrNull()
     }
 
     /** Inverse of [mediaMetaJsonOf]: the served media fields. */
@@ -4233,13 +4246,9 @@ object MatrixRepository {
         var replyToSender: String? = null
         var replyToExcerpt: String? = null
         if (replyToEventId != null) {
-            withTimeoutOrNull(ROOM_BUDGET_MS) {
-                c.room.getTimelineEvent(matrixRoomId, EventId(replyToEventId)).firstOrNull()
-            }?.let { target ->
+            replyTargetEvent(c, matrixRoomId, replyToEventId)?.let { target ->
                 replyToSender = senderNameOf(c, matrixRoomId, target.event.sender)
-                (resolvedContentOf(target) as? RoomMessageEventContent.TextBased)?.let {
-                    replyToExcerpt = replyExcerptOf(it.body)
-                }
+                replyToExcerpt = replyExcerptFor(resolvedContentOf(target) as? RoomMessageEventContent)
             }
         }
         return ChatsMethods.GetMessages.Message(
@@ -10086,6 +10095,11 @@ object MatrixRepository {
         }
         work.scope.launch {
             delay(THREAD_ROW_REPAIR_DELAY_MS)
+            runCatching { repairMissingReplyTargets(c) }
+                .onFailure { android.util.Log.w(TAG, "reply-target heal failed: ${it.message}") }
+        }
+        work.scope.launch {
+            delay(THREAD_ROW_REPAIR_DELAY_MS)
             // Sequence the two fresh-login healers (LP3 2026-12-12): running
             // this crawl concurrently with the key-restore crawl starved the
             // restore — 83% of its 87 min was 30 s stalls that ended only when
@@ -10125,6 +10139,30 @@ object MatrixRepository {
                 }
             }
         }
+    }
+
+    /** One-shot per install (pref-gated): fills `replyToId` on stored reply
+     *  rows a prior build wrote without it (the reply header vanished once the
+     *  echo replaced the optimistic row; LP3 feedback 2026-12-17). */
+    private suspend fun repairMissingReplyTargets(c: MatrixClient) {
+        val prefs = lightContext?.chatsPrefs() ?: return
+        if (prefs.getBoolean(KEY_REPLY_TARGET_HEAL_DONE, false)) return
+        val pairs = ThreadRowStore.messageRowsMissingReplyTarget(c)
+        if (pairs.isNotEmpty()) {
+            var patched = 0
+            for ((roomId, eventIds) in pairs.groupBy({ it.first }, { it.second })) {
+                val rows = threadRowsFromRound(c, RoomId(roomId), eventIds)
+                    .filter { it.replyToId != null }
+                if (rows.isEmpty()) continue
+                ThreadRowStore.writeRows(c, rows)
+                patched += rows.size
+                bumpMessagePageRevision(roomId)
+            }
+            if (patched > 0) {
+                android.util.Log.i(TAG, "thread-store: healed $patched reply target(s)")
+            }
+        }
+        prefs.edit().putBoolean(KEY_REPLY_TARGET_HEAL_DONE, true).apply()
     }
 
     /** One-shot per install (pref-gated): re-fold edit side rows written
@@ -11002,6 +11040,7 @@ object MatrixRepository {
                 body = msg.body,
                 formattedHtml = msg.formattedHtml,
                 contentType = msg.contentType,
+                replyToId = msg.replyToId ?: row.replyToId,
                 mediaMeta = mediaMetaJsonOf(msg),
                 // The seed's rendered rows carry the page's Beeper status (its
                 // status events ride outside the mapped ids); the inline path's
@@ -11783,9 +11822,7 @@ object MatrixRepository {
         var replyToSender: String? = null
         var replyToExcerpt: String? = null
         if (replyTargetId != null) {
-            withTimeoutOrNull(ROOM_BUDGET_MS) {
-                c.room.getTimelineEvent(roomId, EventId(replyTargetId)).firstOrNull()
-            }?.let { target ->
+            replyTargetEvent(c, roomId, replyTargetId)?.let { target ->
                 replyToSender = senderNameOf(c, roomId, target.event.sender)
                 replyToExcerpt = replyExcerptFor(resolvedContentOf(target) as? RoomMessageEventContent)
             }

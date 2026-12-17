@@ -2131,7 +2131,7 @@ internal const val LOADING_TEXT_GRACE_MS = 300L
 /** One-line excerpt of a reply target's body for an optimistic row's header
  *  (the sync echo re-resolves it server-side): the first non-empty line,
  *  capped with an ellipsis. */
-private fun replyExcerptOf(body: String): String? =
+internal fun replyExcerptOf(body: String): String? =
     body.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
         ?.takeIf { it.isNotEmpty() }
         ?.let { if (it.length > 80) it.take(79) + "…" else it }

@@ -341,6 +341,24 @@ class ComposerScreen(
                         ),
                         modifier = Modifier.padding(bottom = 1f.gridUnitsAsDp()),
                     )
+                    // Reply preview above the input — same one-line quote as
+                    // the thread row's header; tapping it cancels the reply.
+                    if (replyingTo != null) {
+                        replyTarget?.let { replyExcerptOf(it.body) }?.let { excerpt ->
+                            LightText(
+                                text = "reply to \"${cappedReplyExcerpt(excerpt)}\"",
+                                variant = LightTextVariant.Superfine,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .lightClickable { viewModel.cancelReply() }
+                                    .padding(
+                                        horizontal = 2f.gridUnitsAsDp(),
+                                        vertical = 0.5f.gridUnitsAsDp(),
+                                    ),
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)

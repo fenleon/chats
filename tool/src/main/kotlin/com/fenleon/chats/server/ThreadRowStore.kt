@@ -183,22 +183,21 @@ object ThreadRowStore {
                                         row.eventId,
                                     ),
                                 )
-                            } else if (existing.prevEventId == null && row.prevEventId != null) {
-                                // Link self-heal — LEGACY-STORE COMPAT (the
-                                // seed routes through the canonical builder
-                                // since the 2026-09-19 unification, so new
-                                // rows always carry links): rows written by
-                                // pre-unification seeds carry null
-                                // prevEventId; when a chain walk re-covers
-                                // them, patch in place — hasMore at the
-                                // store's bottom depends on it. Converges:
-                                // once patched the branch never fires again.
+                            } else if ((existing.prevEventId == null && row.prevEventId != null) ||
+                                (existing.replyToId == null && row.replyToId != null)
+                            ) {
+                                // Link / reply-target self-heal — LEGACY-STORE
+                                // COMPAT: rows written before the builder
+                                // carried these fields patch in place when a
+                                // re-write covers them. Converges: once
+                                // patched the branch never fires again.
                                 sq.execSQL(
-                                    "UPDATE ThreadRow SET prevEventId=?,batchBefore=? " +
+                                    "UPDATE ThreadRow SET prevEventId=?,batchBefore=?,replyToId=? " +
                                         "WHERE roomId=? AND eventId=?",
                                     arrayOf<Any?>(
-                                        row.prevEventId,
+                                        row.prevEventId ?: existing.prevEventId,
                                         row.batchBefore ?: existing.batchBefore,
+                                        row.replyToId ?: existing.replyToId,
                                         row.roomId,
                                         row.eventId,
                                     ),
@@ -503,6 +502,25 @@ object ThreadRowStore {
                         "JOIN TimelineEventRelation rel ON rel.roomId=tr.roomId " +
                         "AND rel.eventId=tr.eventId " +
                         "WHERE tr.kind='message' AND rel.relationType='m.replace'",
+                    emptyArray<String>(),
+                ).use { cur ->
+                    buildList { while (cur.moveToNext()) add(cur.getString(0) to cur.getString(1)) }
+                }
+            }.getOrDefault(emptyList())
+        }
+    }
+
+    /** Message rows whose stored event is a reply (m.in_reply_to) but whose
+     *  cached replyToId is null — the reply-target heal's scan input. */
+    suspend fun messageRowsMissingReplyTarget(c: MatrixClient): List<Pair<String, String>> {
+        val db = database(c) ?: return emptyList()
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                db.openHelper.writableDatabase.query(
+                    "SELECT tr.roomId, tr.eventId FROM ThreadRow tr " +
+                        "JOIN TimelineEvent te ON te.roomId=tr.roomId AND te.eventId=tr.eventId " +
+                        "WHERE tr.kind='message' AND tr.replyToId IS NULL " +
+                        "AND te.value LIKE '%\"m.in_reply_to\"%'",
                     emptyArray<String>(),
                 ).use { cur ->
                     buildList { while (cur.moveToNext()) add(cur.getString(0) to cur.getString(1)) }
