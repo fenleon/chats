@@ -227,9 +227,11 @@ internal fun retryableOutboxError(error: RoomOutboxMessage.SendError?): Boolean 
  * The Chats Matrix core. Owns the [MatrixClient] lifecycle — login, session
  * restore from the Room store, logout — and exposes snapshot queries for the
  * tool (rooms, messages, send, read, typing). The sync loop runs while the
- * tool is foreground ([startSync]/[stopSync]) and, in the dev line's
- * "Always on" mode, also in the background under the SDK foreground service
- * with ntfy push wake-ups and keyed per-room notifications.
+ * tool is foreground ([startSync]/[stopSync]). In the dev line's "Always on"
+ * mode the SDK foreground service keeps the process alive in the background,
+ * but the continuous long-poll loop still only runs while the tool is on
+ * screen — in the background ntfy push wake-ups run one-shot sync rounds
+ * (plus a periodic fallback job) and post keyed per-room notifications.
  */
 object MatrixRepository {
 
@@ -714,6 +716,14 @@ object MatrixRepository {
     private var toolForeground = false
 
     /**
+     * Whether the continuous long-poll loop should run: only while the tool
+     * is on screen. In Always-on background the push wake-ups + the periodic
+     * fallback job drive sync instead — a 30 s long-poll all night kept the
+     * LP3 modem busy ~35 min/h for ~1 MB of traffic (2026-12-27 audit).
+     */
+    private val longPollWanted: Boolean get() = syncWanted && toolForeground
+
+    /**
      * "Always on" background sync: the SDK background-sync service keeps the
      * process alive, the sync loop keeps running while the tool is closed, and
      * push wake-ups are subscribed.
@@ -833,7 +843,7 @@ object MatrixRepository {
                     // must re-arm it. Never outside the open-tool window
                     // (open-only sync).
                     inProcessSyncRunning = false
-                    if (syncWanted) startSyncLoop()
+                    if (longPollWanted) startSyncLoop()
                     // Trixnity parks a send that failed while offline with a
                     // recorded sendError and never retries it on its own —
                     // clear those so queued sends go out now that the network
@@ -846,7 +856,8 @@ object MatrixRepository {
 
     /** Called once from [ChatClient.bootstrap] at tool start; restores a
      *  stored session if there is one. Sync itself is NOT started here — the
-     *  tool screens' show/pause hooks drive it (open-only sync). */
+     *  tool-level resume/pause hooks ([ChatsEntryPoint]) drive it (open-only
+     *  sync). */
     fun init(slc: SealedLightContext) {
         if (lightContext == null) lightContext = slc
         enableTrixnityLogging()
@@ -877,11 +888,11 @@ object MatrixRepository {
         // The initial emission for the current network is a no-op
         // (networkWasLost starts false).
         observeNetworkLosses(slc)
-        // Open-only sync driver: each tool screen calls [startSync] on show
-        // (every activity resume re-fires the shown screen's onScreenShow)
-        // and [stopSync] on the tool's activity pause. In-tool navigation
-        // never pauses the activity, so the loop spans whole tool sessions;
-        // leaving the tool (toolbox / home) pauses it and ends sync.
+        // Open-only sync driver: tool-level — ChatsEntryPoint.onToolResumed /
+        // onToolPaused (the LightActivity's resume/pause) call [startSync] and
+        // [stopSync]. In-tool navigation never pauses the activity, so the
+        // loop spans whole tool sessions; leaving the tool (toolbox / home /
+        // screen off) pauses it and ends sync.
         scope.launch {
             // Restore the session regardless of the sync toggle. GetAccountState
             // reads the live client, so a paused app that skips the restore
@@ -897,6 +908,7 @@ object MatrixRepository {
     fun startSync() {
         toolForeground = true
         syncWanted = true
+        android.util.Log.d(TAG, "startSync (tool shown)")
         // The user is looking at the tool: the notifications have done their job.
         lightContext?.let(::clearMessageAlert)
         scope.launch {
@@ -909,29 +921,34 @@ object MatrixRepository {
     }
 
     /**
-     * Stops the open-only sync loop when the tool activity pauses — unless
-     * "Always on" background sync is enabled, in which case the loop and push
-     * subscription keep running in the SDK's foreground service.
+     * Stops the long-poll sync loop when the tool activity pauses. In
+     * "Always on" the push subscription and process stay alive in the SDK's
+     * foreground service; background sync happens through push wake-ups and
+     * the periodic fallback job instead of the continuous loop.
      */
     fun stopSync() {
         toolForeground = false
-        if (alwaysOnSync) return
-        syncWanted = false
+        android.util.Log.d(TAG, "stopSync (tool closed, alwaysOn=$alwaysOnSync)")
+        if (!alwaysOnSync) syncWanted = false
+        if (!alwaysOnSync || sessionExpired) PushChannel.stop()
         val c = client ?: return
         scope.launch {
             runCatching { c.stopSync() }
+                .onFailure { android.util.Log.w(TAG, "stopSync failed: ${it.message}") }
             inProcessSyncJob?.cancel()
             inProcessSyncJob = null
             inProcessSyncRunning = false
-            PushChannel.stop()
+            android.util.Log.d(TAG, "sync loop stopped (tool closed)")
             Diagnostics.record("sync stopped (tool closed)")
         }
     }
 
     /**
-     * Enables/disables "Always on" background sync: keeps the sync loop and
-     * push wake-ups running while the tool is closed. The caller owns the SDK
-     * background-sync foreground service lifecycle.
+     * Enables/disables "Always on" background sync: keeps the process alive
+     * via the SDK foreground service and the push wake-ups running while the
+     * tool is closed. The continuous long-poll loop only runs while the tool
+     * is on screen. The caller owns the SDK background-sync foreground
+     * service lifecycle.
      */
     fun setAlwaysOnSync(enabled: Boolean) {
         alwaysOnSync = enabled
@@ -940,7 +957,7 @@ object MatrixRepository {
             scope.launch {
                 val c = client ?: ensureClient() ?: return@launch
                 if (alwaysOnSync) {
-                    startSyncLoop()
+                    if (longPollWanted) startSyncLoop()
                     lightContext?.let { PushChannel.start(it, c) }
                 }
             }
@@ -1692,7 +1709,7 @@ object MatrixRepository {
         }
         // Restart the loop on the new full filter (same shape as the
         // network-recovery reset) — only within the open-tool window.
-        if (syncWanted) {
+        if (longPollWanted) {
             startSyncLoop()
             confirmInitialSync(c)
         }
@@ -6344,7 +6361,7 @@ object MatrixRepository {
                 // Re-arm the loop on the new client — its loop belonged to the
                 // closed old one, and without this the tool sits with a stuck
                 // "Can't reach server" banner.
-                if (syncWanted) startSyncLoop()
+                if (longPollWanted) startSyncLoop()
             } finally {
                 mediaHealInFlight = false
                 mediaStackSick = false

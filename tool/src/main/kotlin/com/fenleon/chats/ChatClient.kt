@@ -32,13 +32,13 @@ object ChatClient {
         MatrixRepository.init(slc)
     }
 
-    /** Starts the open-only sync loop (a tool screen was shown / activity
-     *  resumed). Idempotent; respects the Settings → Sync toggle. */
+    /** Starts the open-only sync loop (the tool resumed — ChatsEntryPoint.onToolResumed).
+     *  Idempotent; respects the Settings → Sync toggle. */
     fun startSync() {
         runCatching { MatrixRepository.startSync() }
     }
 
-    /** Ends sync while the tool is backgrounded (the tool's activity paused). */
+    /** Ends sync while the tool is backgrounded (ChatsEntryPoint.onToolPaused). */
     fun stopSync() {
         runCatching { MatrixRepository.stopSync() }
     }

@@ -95,8 +95,6 @@ class AccountViewModel : LightViewModel<Unit>() {
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
-        // Open-only sync driver (see ChatListScreen): resume re-fires this.
-        ChatClient.startSync()
         // No thread is on screen here; let the companion notify again.
         viewModelScope.launch { ChatClient.setActiveRoom(null) }
         refreshStatus()
@@ -110,7 +108,6 @@ class AccountViewModel : LightViewModel<Unit>() {
 
     override fun onAppPause() {
         super.onAppPause()
-        ChatClient.stopSync()
         stopPolling()
     }
 

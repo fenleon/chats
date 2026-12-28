@@ -61,13 +61,11 @@ class MessagesViewModel : LightViewModel<Unit>() {
 
     override fun onAppPause() {
         super.onAppPause()
-        ChatClient.stopSync()
         stopPolling()
     }
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
-        ChatClient.startSync()
         viewModelScope.launch { ChatClient.setActiveRoom(null) }
         refreshStatus()
         startPolling()

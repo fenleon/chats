@@ -29,7 +29,9 @@ import kotlin.time.Duration.Companion.minutes
 
 /*
  * Background sync modes: "Always on" (default) runs the SDK foreground sync
- * service (continuous sync + push wake-ups + live per-event notifications);
+ * service — push wake-ups + live per-event notifications, with a slow
+ * periodic fallback round in the same job slot (the continuous long-poll
+ * loop only runs while the tool is on screen; see MatrixRepository.stopSync);
  * the timed modes restore the session in a periodic job, run ONE sync round,
  * and post a keyed notification per room with something new. "Off" cancels both.
  * Opening any Messages screen clears the notifications.
@@ -172,18 +174,29 @@ object MessageCheckSetting {
     }
 }
 
+/** Safety-net sync interval for Always-on when push misses (WorkManager's floor is 15 min). */
+private val ALWAYS_ON_FALLBACK_INTERVAL = 15.minutes
+
+/**
+ * Arms the Always-on fallback job: one silent sync round per interval so a
+ * dropped push/SSE subscription can't leave messages unnotified.
+ */
+fun scheduleAlwaysOnFallback(context: SealedLightContext) {
+    runCatching { LightWork.enqueuePeriodic(context, CHECK_JOB_KEY, ALWAYS_ON_FALLBACK_INTERVAL) }
+        .onFailure { Log.w(TAG, "couldn't schedule the always-on fallback", it) }
+}
+
 /**
  * Applies the background sync mode: Always on starts the SDK foreground sync
- * service (continuous sync + push wake-ups), the timed modes use the periodic
- * check job, Off cancels both.
+ * service (push wake-ups + periodic fallback), the timed modes use the
+ * periodic check job with per-room alerts, Off cancels both.
  */
 fun scheduleMessageCheck(context: SealedLightContext, interval: MessageCheckInterval) {
     if (interval == MessageCheckInterval.AlwaysOn) {
-        runCatching { LightWork.cancel(context, CHECK_JOB_KEY) }
-            .onFailure { Log.w(TAG, "couldn't cancel the message check", it) }
         MatrixRepository.setAlwaysOnSync(true)
         runCatching { context.backgroundSync.start("Messages", "Syncing messages") }
             .onFailure { Log.w(TAG, "couldn't start background sync", it) }
+        scheduleAlwaysOnFallback(context)
         return
     }
     runCatching { context.backgroundSync.stop() }
@@ -216,7 +229,26 @@ val checkMessagesJob: LightJobHandler = { ctx, _ ->
         store.interval.first() == MessageCheckInterval.Off ->
             LightJobResult.Success(emptyMap(), null, "off")
         store.interval.first() == MessageCheckInterval.AlwaysOn ->
-            LightJobResult.Success(emptyMap(), null, "always on")
+            // Fallback for Always-on: push wake-ups — plus the next tool open —
+            // do the foreground sync. If this job starts a cold process the
+            // in-memory Always-on flag may not be set yet; re-arm it first.
+            if (MatrixRepository.isToolOpen) {
+                LightJobResult.Success(emptyMap(), null, "on screen")
+            } else {
+                if (!MatrixRepository.isInitialized) MatrixRepository.init(ctx)
+                if (!MatrixRepository.isAlwaysOnSync) MatrixRepository.setAlwaysOnSync(true)
+                if (MatrixRepository.ensureClient() == null) {
+                    LightJobResult.Success(emptyMap(), null, "signed out")
+                } else {
+                    val round = MatrixRepository.backgroundCheckRound()
+                    if (round.isFailure) {
+                        Log.w(TAG, "always-on fallback round failed: ${round.exceptionOrNull()?.message}")
+                        LightJobResult.Retry
+                    } else {
+                        LightJobResult.Success(emptyMap(), null, "always-on fallback")
+                    }
+                }
+            }
         MatrixRepository.isToolOpen ->
             LightJobResult.Success(emptyMap(), null, "on screen")
         else -> {

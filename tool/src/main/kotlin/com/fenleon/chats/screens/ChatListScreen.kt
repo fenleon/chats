@@ -207,9 +207,6 @@ class ChatListViewModel : LightViewModel<Unit>() {
 
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
-        // Open-only sync driver: every activity resume re-fires the shown
-        // screen's onScreenShow, so start here; the pause hook stops it.
-        ChatClient.startSync()
         screen.takeLaunchExtra("chats.notifyRoomId")?.let { pendingRoomId = it }
         maybeOpenPendingRoom()
         // No thread is on screen here; let the companion notify again.
@@ -230,7 +227,6 @@ class ChatListViewModel : LightViewModel<Unit>() {
 
     override fun onAppPause() {
         super.onAppPause()
-        ChatClient.stopSync()
         stopPolling()
     }
 

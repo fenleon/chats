@@ -588,14 +588,8 @@ class PickPhotoViewModel(
     private var awaitingPermission = false
     private var initialized = false
 
-    override fun onAppPause() {
-        super.onAppPause()
-        ChatClient.stopSync()
-    }
-
     override fun onScreenShow(screen: SimpleLightScreen<Unit>) {
         super.onScreenShow(screen)
-        ChatClient.startSync()
         if (awaitingPermission) {
             awaitingPermission = false
             checkPermissionAndLoad(fromPromptReturn = true)
