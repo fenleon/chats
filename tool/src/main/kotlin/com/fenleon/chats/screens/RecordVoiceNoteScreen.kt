@@ -85,7 +85,7 @@ class RecordVoiceNoteScreen(
             roomId,
             lightContext,
             DefaultLightAudio(sealedActivity),
-            lineRoom = network?.trim().equals("line", ignoreCase = true),
+            lineRoomHint = network?.trim().equals("line", ignoreCase = true),
         )
 
     @Composable
@@ -240,7 +240,7 @@ class RecordVoiceNoteViewModel(
     private val roomId: String,
     private val lightContext: SealedLightContext,
     private val audio: LightAudio,
-    private val lineRoom: Boolean = false,
+    private val lineRoomHint: Boolean = false,
 ) : LightViewModel<Boolean>() {
 
     val recording = mutableStateOf(false)
@@ -316,7 +316,10 @@ class RecordVoiceNoteViewModel(
         }
     }
 
-    private fun startRecording() {
+    private suspend fun startRecording() {
+        // The UI network label lags for fresh rooms (network map TTL); the
+        // server's m.bridge state is authoritative.
+        val lineRoom = lineRoomHint || withContext(Dispatchers.IO) { ChatClient.isLineRoom(roomId) }
         val cacheDir = File(lightContext.filesDir, "cache").apply { mkdirs() }
         val ext = if (lineRoom) "m4a" else "ogg"
         val file = File(cacheDir, "voice_${System.currentTimeMillis()}.$ext")

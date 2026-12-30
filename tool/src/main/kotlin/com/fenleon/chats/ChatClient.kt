@@ -306,6 +306,10 @@ object ChatClient {
     fun clipboardText(): String? =
         runCatching { ChatsClipboard.getText() }.getOrNull()?.takeIf { it.isNotBlank() }
 
+    /** True when [roomId] is a LINE bridge room (room-state check). */
+    suspend fun isLineRoom(roomId: String): Boolean =
+        runCatching { MatrixRepository.isLineRoom(roomId) }.getOrDefault(false)
+
     /** Uploads a recorded voice note (ogg/opus or, for LINE, m4a/AAC) to [roomId]. */
     suspend fun sendVoiceNote(
         roomId: String,

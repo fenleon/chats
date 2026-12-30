@@ -9422,6 +9422,44 @@ object MatrixRepository {
         return roomFlagsCache + roomFlagsOverlay
     }
 
+    /**
+     * True when [roomId] is a LINE bridge room. Resolved from the room's
+     * bridge state first (m.bridge / uk.half-shot.bridge: protocol id or
+     * displayname, com.beeper.bridge_name, or the @linebot bridgebot) so
+     * freshly-created rooms count immediately; the room-list network label
+     * is the fallback. Picks the voice-note container ([sendVoiceNote]): LINE
+     * wants m4a/AAC, WhatsApp/Instagram Ogg/Opus.
+     */
+    suspend fun isLineRoom(roomId: String): Boolean {
+        val c = client ?: return false
+        val matrixRoomId = runCatching { RoomId(roomId) }.getOrNull() ?: return false
+        val bridge = withTimeoutOrNull(ROOM_BUDGET_MS) {
+            val txManager = c.di.get<StoreTransactionManager>(StoreTransactionManager::class)
+            txManager.readTransaction {
+                val stateRepo = c.di.get<RoomStateRepository>(RoomStateRepository::class)
+                suspend fun stateRaw(type: String) =
+                    (stateRepo.get(RoomStateRepositoryKey(matrixRoomId, type), "")?.content as? UnknownEventContent)?.raw
+                stateRaw(BRIDGE_STATE_TYPE) ?: stateRaw(LEGACY_BRIDGE_STATE_TYPE)
+            }
+        }
+        if (bridge != null) {
+            val protocol = bridge["protocol"] as? JsonObject
+            val protocolId = protocol?.get("id")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val protocolName = protocol?.get("displayname")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val bridgeName = bridge["com.beeper.bridge_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val botLocalpart = bridge["bridgebot"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                .substringAfter("@").substringBefore(":")
+            if (protocolName.equals("LINE", ignoreCase = true) ||
+                protocolId == "line" ||
+                protocolId == "github.com/highesttt/matrix-line-messenger" ||
+                bridgeName.equals("line", ignoreCase = true) ||
+                (botLocalpart.startsWith("line", ignoreCase = true) && botLocalpart.endsWith("bot", ignoreCase = true))
+            ) return true
+        }
+        val label = networkByRoomCache[roomId] ?: roomListCache[roomId]?.room?.network
+        return label?.trim().equals("LINE", ignoreCase = true)
+    }
+
     /** "WhatsApp (+61420460590)" → "WhatsApp"; a plain name keeps itself. */
     private fun networkLabelOf(spaceName: String): String {
         val trimmed = spaceName.trim()
