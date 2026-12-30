@@ -6522,7 +6522,11 @@ object MatrixRepository {
                 val ctx = lightContext ?: return false to "no context"
                 // Play from a fresh temp copy so stopping playback (which
                 // deletes the played file) doesn't consume the pending copy.
-                val tmp = java.io.File(ctx.cacheDir(), "voice_$txnId")
+                val ext = local.extension
+                val tmp = java.io.File(
+                    ctx.cacheDir(),
+                    if (ext.isEmpty()) "voice_$txnId" else "voice_$txnId.$ext",
+                )
                 if (runCatching { local.copyTo(tmp, overwrite = true) }.isSuccess) {
                     android.util.Log.d(TAG, "playVoiceNote: playing local pending audio (id=$eventId)")
                     return playLocalAudioFile(
@@ -6987,20 +6991,24 @@ object MatrixRepository {
     }
 
     /**
-     * Uploads and sends a recorded voice note (an ogg/Opus file) to the room —
-     * encrypted media when the room is end-to-end encrypted (WhatsApp/Beeper),
-     * plain otherwise. The content is hand-built as an
-     * [RoomMessageEventContent.Unknown] (whose raw JSON is sent verbatim) so
-     * it can carry the `org.matrix.msc3245.voice` marker: the WhatsApp bridge
-     * renders an m.audio as a WhatsApp *voice note* only when that key is
-     * present, otherwise WhatsApp shows a plain audio file. Trixnity's typed audio DSL has no extension slot, so the
-     * upload is done here (same encrypted/plain split the DSL performs).
-     * `audio/ogg; codecs=opus` is the MSC3245 canonical voice-message
-     * mimetype — every Matrix client and the mautrix bridges treat it as a
-     * voice message, and it is ~2-3× smaller than the old AAC/m4a notes.
+     * Uploads and sends a recorded voice note (ogg/Opus, or m4a/AAC for LINE
+     * rooms) to the room — encrypted media when the room is end-to-end
+     * encrypted (WhatsApp/Beeper), plain otherwise. The content is hand-built
+     * as a [RoomMessageEventContent.Unknown] (whose raw JSON is sent verbatim)
+     * so it can carry the `org.matrix.msc3245.voice` marker: the WhatsApp
+     * bridge renders an m.audio as a WhatsApp *voice note* only when that key
+     * is present, otherwise WhatsApp shows a plain audio file. Trixnity's
+     * typed audio DSL has no extension slot, so the upload is done here (same
+     * encrypted/plain split the DSL performs). `audio/ogg; codecs=opus` is the
+     * MSC3245 canonical voice-message mimetype; LINE audio is m4a/AAC
+     * (`audio/mp4`) instead — the LINE bridge sends that untouched and
+     * transcodes everything else with ffmpeg. Body/filename and the always-
+     * present `info.duration` match Beeper Android's voice notes (the LINE
+     * bridge forwards duration as DURATION/AUDLEN). [durationMs] comes from
+     * the recorder's wall clock; MediaMetadataRetriever is the fallback.
      * @return true when the send was enqueued.
      */
-    suspend fun sendVoiceNote(roomId: String, file: java.io.File): Boolean {
+    suspend fun sendVoiceNote(roomId: String, file: java.io.File, durationMs: Long? = null): Boolean {
         val c = client ?: return false
         val matrixRoomId = RoomId(roomId)
         // One-shot self-heal for the bridge-key bug window (see the
@@ -7008,17 +7016,19 @@ object MatrixRepository {
         // scan per room is a ~250-event walk; async, LP3 ).
         healStaleMegolmIfNeeded(c, matrixRoomId)
         val bytes = file.readBytes()
-        val durationMs = runCatching {
+        val measuredDurationMs = durationMs?.takeIf { it > 0 } ?: runCatching {
             val retriever = android.media.MediaMetadataRetriever()
             retriever.setDataSource(file.absolutePath)
             val ms = retriever.extractMetadata(
                 android.media.MediaMetadataRetriever.METADATA_KEY_DURATION,
-            )?.toLongOrNull()
+            )?.toLongOrNull()?.takeIf { it > 0 }
             retriever.release()
             ms
-        }.getOrNull()
+        }.getOrNull() ?: 0L
         val mediaService = c.di.get<MediaService>(MediaService::class)
-        val mimeType = "audio/ogg; codecs=opus"
+        val isM4a = file.name.endsWith(".m4a", ignoreCase = true)
+        val mimeType = if (isM4a) "audio/mp4" else "audio/ogg; codecs=opus"
+        val voiceFileName = if (isM4a) "voice_message.m4a" else "voice_message.ogg"
         val isEncryptedRoom = withTimeoutOrNull(ROOM_BUDGET_MS) {
             c.room.getById(matrixRoomId).first()?.encrypted
         } == true
@@ -7039,12 +7049,12 @@ object MatrixRepository {
             val sentFile = encryptedFile.copy(url = mxcUrl)
             buildJsonObject {
                 put("msgtype", "m.audio")
-                put("body", "")
-                put("filename", "voice.ogg")
+                put("body", "voice_message")
+                put("filename", voiceFileName)
                 putJsonObject("info") {
                     put("mimetype", mimeType)
                     put("size", bytes.size)
-                    if (durationMs != null) put("duration", durationMs)
+                    put("duration", measuredDurationMs)
                 }
                 putJsonObject("org.matrix.msc3245.voice") {}
                 put("file", json.parseToJsonElement(json.encodeToString(EncryptedFile.serializer(), sentFile)))
@@ -7058,12 +7068,12 @@ object MatrixRepository {
             val url = mediaService.uploadMedia(cacheUri).getOrNull() ?: return false
             buildJsonObject {
                 put("msgtype", "m.audio")
-                put("body", "")
-                put("filename", "voice.ogg")
+                put("body", "voice_message")
+                put("filename", voiceFileName)
                 putJsonObject("info") {
                     put("mimetype", mimeType)
                     put("size", bytes.size)
-                    if (durationMs != null) put("duration", durationMs)
+                    put("duration", measuredDurationMs)
                 }
                 putJsonObject("org.matrix.msc3245.voice") {}
                 put("url", url)
@@ -7071,18 +7081,18 @@ object MatrixRepository {
         }
         val content = RoomMessageEventContent.Unknown(
             type = RoomMessageEventContent.FileBased.Audio.TYPE,
-            body = "",
+            body = "voice_message",
             raw = raw,
         )
         val txnId = runCatching {
             c.room.sendMessage(matrixRoomId) {
-                // Empty body: other clients render the body as the caption,
-                // and Beeper/WhatsApp showed "Voice note" as a text message
-                // — voice notes carry no caption.
+                // Beeper's voice-message body/filename: bridges key off
+                // m.audio + msc3245.voice, and this placeholder keeps other
+                // clients from rendering an empty caption row.
                 content(content)
             }
         }.getOrNull() ?: return false
-        android.util.Log.d(TAG, "SendVoiceNote: room=$roomId txn=$txnId bytes=${bytes.size} duration=${durationMs}ms voice=m.audio+msc3245")
+        android.util.Log.d(TAG, "SendVoiceNote: room=$roomId txn=$txnId bytes=${bytes.size} duration=${measuredDurationMs}ms mime=$mimeType voice=m.audio+msc3245")
         // Keep the served store page — re-opening serves it instantly
         // with the optimistic "Voice note" row injected ([injectPendingEchoes])
         // until the sync echo lands (the ingest writer's revision bump then
@@ -7095,10 +7105,12 @@ object MatrixRepository {
         // stay playable until the sync echo replaces it. Best-effort: a failed copy
         // just leaves the pending row unplayable, the send is unaffected.
         val localFile = runCatching {
-            java.io.File(lightContext?.cacheDir() ?: return@runCatching null, "voice_pending_$txnId.ogg")
-                .also { file -> file.writeBytes(bytes) }
+            java.io.File(
+                lightContext?.cacheDir() ?: return@runCatching null,
+                "voice_pending_$txnId.${if (isM4a) "m4a" else "ogg"}",
+            ).also { file -> file.writeBytes(bytes) }
         }.getOrNull()
-        roomPending[txnId] = PendingAudioSend(txnId, System.currentTimeMillis(), durationMs, localFile)
+        roomPending[txnId] = PendingAudioSend(txnId, System.currentTimeMillis(), measuredDurationMs, localFile)
         wakeAfterSend(matrixRoomId.full)
         // Text sends resolve their row the moment the /send 200 ack lands (the
         // RPC returns the real event id and the composer swaps it in); a voice
@@ -9410,10 +9422,11 @@ object MatrixRepository {
      * unfamiliar.
      */
     private val ACCOUNT_NETWORK_NAMES = setOf(
-        "whatsapp", "instagram", "telegram", "imessage", "sms", "signal",
-        "slack", "discord", "facebook messenger", "messenger", "x", "twitter",
-        "linkedin", "google chat", "hangouts", "matrix", "beeper", "note to self",
-        "phone", "threads",
+        "whatsapp", "instagram", "telegram", "imessage", "sms", "google messages",
+        "google voice", "signal", "line", "slack", "discord", "facebook",
+        "facebook messenger", "messenger", "x", "twitter", "linkedin",
+        "google chat", "hangouts", "tumblr", "tumblr dms", "matrix", "beeper",
+        "note to self", "phone", "threads",
     )
 
     private fun isAccountSpace(spaceName: String, heroes: List<UserId>): Boolean {
@@ -9566,8 +9579,8 @@ object MatrixRepository {
     // Fetched lazily per bridge (see [bridgeContacts]) and cached; no polling.
     private val BRIDGE_KEYS = setOf(
         "whatsapp", "instagramgo", "signal", "telegram", "imessagego", "gmessages",
-        "discordgo", "slackgo", "twitter", "linkedin", "facebookgo", "googlechat",
-        "line", "tumblrdms",
+        "gvoice", "discordgo", "slackgo", "twitter", "linkedin", "facebookgo",
+        "googlechat", "line", "tumblrdms",
     )
 
     private data class BridgeContact(

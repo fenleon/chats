@@ -64,20 +64,27 @@ import kotlinx.coroutines.withContext
  *
  * Recording starts as soon as the panel opens — Opus in an ogg container (the
  * MSC3245 canonical voice-message format, ~2-3× smaller than AAC/m4a at
- * speech bitrates); tap to stop; the take plays back; SEND uploads it as an
- * m.audio message in [roomId]. A mic denial shows why, with a retry — never a
- * silent drop.
+ * speech bitrates); LINE rooms record AAC in an m4a container instead, the
+ * only format LINE accepts without a bridge-side transcode. Tap to stop; the
+ * take plays back; SEND uploads it as an m.audio message in [roomId]. A mic
+ * denial shows why, with a retry — never a silent drop.
  */
 class RecordVoiceNoteScreen(
     private val sealedActivity: SealedLightActivity,
     private val roomId: String,
+    private val network: String? = null,
 ) : LightScreen<Boolean, RecordVoiceNoteViewModel>(sealedActivity) {
 
     override val viewModelClass: Class<RecordVoiceNoteViewModel>
         get() = RecordVoiceNoteViewModel::class.java
 
     override fun createViewModel(): RecordVoiceNoteViewModel =
-        RecordVoiceNoteViewModel(roomId, lightContext, DefaultLightAudio(sealedActivity))
+        RecordVoiceNoteViewModel(
+            roomId,
+            lightContext,
+            DefaultLightAudio(sealedActivity),
+            lineRoom = network?.trim().equals("line", ignoreCase = true),
+        )
 
     @Composable
     override fun Content() {
@@ -231,6 +238,7 @@ class RecordVoiceNoteViewModel(
     private val roomId: String,
     private val lightContext: SealedLightContext,
     private val audio: LightAudio,
+    private val lineRoom: Boolean = false,
 ) : LightViewModel<Boolean>() {
 
     val recording = mutableStateOf(false)
@@ -243,6 +251,7 @@ class RecordVoiceNoteViewModel(
     val finalDurationSeconds = mutableStateOf(0)
 
     private var recordingStartedAt: Long? = null
+    private var finalDurationMs: Long = 0L
     private var recorder: MediaRecorder? = null
     private var outputFile: File? = null
     /** SDK player for the pre-send preview (speech usage → media volume,
@@ -302,19 +311,29 @@ class RecordVoiceNoteViewModel(
 
     private fun startRecording() {
         val cacheDir = File(lightContext.filesDir, "cache").apply { mkdirs() }
-        val file = File(cacheDir, "voice_${System.currentTimeMillis()}.ogg")
+        val ext = if (lineRoom) "m4a" else "ogg"
+        val file = File(cacheDir, "voice_${System.currentTimeMillis()}.$ext")
         val r = runCatching {
             // No-arg constructor (deprecated on API 31+): avoids needing a
             // Context — the SDK only exposes filesDir/dataStore to tools.
             MediaRecorder().apply {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
-                // Opus in an ogg container (MSC3245 voice messages). Opus
-                // native sample rates are 8/12/16/24/48 kHz; 48 kHz is the
-                // default. 32 kbps is transparent for speech.
-                setOutputFormat(MediaRecorder.OutputFormat.OGG)
-                setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
-                setAudioEncodingBitRate(32_000)
-                setAudioSamplingRate(48_000)
+                if (lineRoom) {
+                    // LINE audio is m4a/AAC; the LINE bridge sends audio/mp4
+                    // untouched and transcodes everything else via ffmpeg.
+                    setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    setAudioEncodingBitRate(64_000)
+                    setAudioSamplingRate(48_000)
+                } else {
+                    // Opus in an ogg container (MSC3245 voice messages). Opus
+                    // native sample rates are 8/12/16/24/48 kHz; 48 kHz is the
+                    // default. 32 kbps is transparent for speech.
+                    setOutputFormat(MediaRecorder.OutputFormat.OGG)
+                    setAudioEncoder(MediaRecorder.AudioEncoder.OPUS)
+                    setAudioEncodingBitRate(32_000)
+                    setAudioSamplingRate(48_000)
+                }
                 setOutputFile(file.absolutePath)
                 prepare()
                 start()
@@ -340,11 +359,18 @@ class RecordVoiceNoteViewModel(
     }
 
     private fun stopRecording() {
+        val startedAt = recordingStartedAt
         releaseRecorder()
         recordingStartedAt = null
+        // Exact wall-clock length for the event's info.duration (the bridge
+        // forwards it as LINE's DURATION/AUDLEN); the timer only has 1 s
+        // resolution.
+        finalDurationMs = startedAt
+            ?.let { (SystemClock.elapsedRealtime() - it).coerceAtLeast(1L) }
+            ?: (finalDurationSeconds.value * 1000L)
         // Keep the recorded length in the timer slot (feedback 2026-08-27:
         // "show you the final length where it was counting").
-        finalDurationSeconds.value = elapsedSeconds.value
+        finalDurationSeconds.value = (finalDurationMs / 1000L).toInt()
         recording.value = false
         // Only enter the preview state if there's a take to preview.
         previewing.value = outputFile != null
@@ -423,6 +449,7 @@ class RecordVoiceNoteViewModel(
         playing.value = false
         sendFailed.value = false
         finalDurationSeconds.value = 0
+        finalDurationMs = 0L
         checkMicThenStart()
     }
 
@@ -453,7 +480,7 @@ class RecordVoiceNoteViewModel(
         }
         viewModelScope.launch {
             val sent = withContext(Dispatchers.IO) {
-                ChatClient.sendVoiceNote(roomId, file)
+                ChatClient.sendVoiceNote(roomId, file, finalDurationMs)
             }
             if (sent) {
                 file.delete()
@@ -480,6 +507,7 @@ class RecordVoiceNoteViewModel(
         outputFile?.delete()
         outputFile = null
         recordingStartedAt = null
+        finalDurationMs = 0L
         elapsedSeconds.value = 0
         finalDurationSeconds.value = 0
         recording.value = false

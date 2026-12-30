@@ -1741,7 +1741,7 @@ class ThreadScreen(
                             LightBarButton.LightIcon(
                                 icon = LightIcons.MICROPHONE,
                                 onClick = {
-                                    navigateTo(screenFactory = { RecordVoiceNoteScreen(it, room.id) }) { sent ->
+                                    navigateTo(screenFactory = { RecordVoiceNoteScreen(it, room.id, room.network) }) { sent ->
                                         if (sent) viewModel.scrollToNewestWhenPosted()
                                     }
                                 },
