@@ -52,7 +52,9 @@ import com.thelightphone.sdk.ui.lightClickable
 import java.io.File
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -252,6 +254,11 @@ class RecordVoiceNoteViewModel(
 
     private var recordingStartedAt: Long? = null
     private var finalDurationMs: Long = 0L
+    /** Waveform bars (0..255, 64 bins) sent as org.matrix.msc1767.audio.waveform
+     *  so WhatsApp renders the voice-note waveform. */
+    private var finalWaveform: List<Int> = emptyList()
+    private val amplitudeSamples = mutableListOf<Int>()
+    private var waveformJob: Job? = null
     private var recorder: MediaRecorder? = null
     private var outputFile: File? = null
     /** SDK player for the pre-send preview (speech usage → media volume,
@@ -346,6 +353,16 @@ class RecordVoiceNoteViewModel(
         }
         recorder = r
         outputFile = file
+        finalWaveform = emptyList()
+        synchronized(amplitudeSamples) { amplitudeSamples.clear() }
+        waveformJob?.cancel()
+        waveformJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(WAVEFORM_SAMPLE_MS)
+                val amplitude = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
+                synchronized(amplitudeSamples) { amplitudeSamples.add(amplitude) }
+            }
+        }
         recordingStartedAt = SystemClock.elapsedRealtime()
         elapsedSeconds.value = 0
         recording.value = true
@@ -353,6 +370,8 @@ class RecordVoiceNoteViewModel(
 
     /** Stops + releases the recorder (idempotent). */
     private fun releaseRecorder() {
+        waveformJob?.cancel()
+        waveformJob = null
         runCatching { recorder?.stop() }
         runCatching { recorder?.release() }
         recorder = null
@@ -368,12 +387,24 @@ class RecordVoiceNoteViewModel(
         finalDurationMs = startedAt
             ?.let { (SystemClock.elapsedRealtime() - it).coerceAtLeast(1L) }
             ?: (finalDurationSeconds.value * 1000L)
+        finalWaveform = synchronized(amplitudeSamples) { buildWaveform(amplitudeSamples.toList()) }
         // Keep the recorded length in the timer slot (feedback 2026-08-27:
         // "show you the final length where it was counting").
         finalDurationSeconds.value = (finalDurationMs / 1000L).toInt()
         recording.value = false
         // Only enter the preview state if there's a take to preview.
         previewing.value = outputFile != null
+    }
+
+    /** Peak amplitude samples → fixed 64-bar waveform in WhatsApp's 0..255 range. */
+    private fun buildWaveform(samples: List<Int>): List<Int> {
+        if (samples.isEmpty()) return emptyList()
+        return List(WAVEFORM_BINS) { i ->
+            val from = (i * samples.size / WAVEFORM_BINS).coerceAtMost(samples.size - 1)
+            val to = maxOf(from + 1, (i + 1) * samples.size / WAVEFORM_BINS).coerceAtMost(samples.size)
+            val peak = samples.subList(from, to).maxOrNull() ?: 0
+            (peak * 255L / 32767L).toInt().coerceIn(0, 255)
+        }
     }
 
     /** Toggles playback of the recorded take before it's sent. */
@@ -450,6 +481,7 @@ class RecordVoiceNoteViewModel(
         sendFailed.value = false
         finalDurationSeconds.value = 0
         finalDurationMs = 0L
+        finalWaveform = emptyList()
         checkMicThenStart()
     }
 
@@ -480,7 +512,7 @@ class RecordVoiceNoteViewModel(
         }
         viewModelScope.launch {
             val sent = withContext(Dispatchers.IO) {
-                ChatClient.sendVoiceNote(roomId, file, finalDurationMs)
+                ChatClient.sendVoiceNote(roomId, file, finalDurationMs, finalWaveform)
             }
             if (sent) {
                 file.delete()
@@ -508,6 +540,8 @@ class RecordVoiceNoteViewModel(
         outputFile = null
         recordingStartedAt = null
         finalDurationMs = 0L
+        finalWaveform = emptyList()
+        synchronized(amplitudeSamples) { amplitudeSamples.clear() }
         elapsedSeconds.value = 0
         finalDurationSeconds.value = 0
         recording.value = false
@@ -520,5 +554,7 @@ class RecordVoiceNoteViewModel(
     companion object {
         private const val TAG = "RecordVoiceNote"
         private const val PERMISSION = "android.permission.RECORD_AUDIO"
+        private const val WAVEFORM_SAMPLE_MS = 100L
+        private const val WAVEFORM_BINS = 64
     }
 }

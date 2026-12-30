@@ -307,8 +307,14 @@ object ChatClient {
         runCatching { ChatsClipboard.getText() }.getOrNull()?.takeIf { it.isNotBlank() }
 
     /** Uploads a recorded voice note (ogg/opus or, for LINE, m4a/AAC) to [roomId]. */
-    suspend fun sendVoiceNote(roomId: String, file: java.io.File, durationMs: Long? = null): Boolean =
-        runCatching { MatrixRepository.sendVoiceNote(roomId, file, durationMs) }.getOrDefault(false)
+    suspend fun sendVoiceNote(
+        roomId: String,
+        file: java.io.File,
+        durationMs: Long? = null,
+        waveform: List<Int>? = null,
+    ): Boolean = runCatching {
+        MatrixRepository.sendVoiceNote(roomId, file, durationMs, waveform)
+    }.getOrDefault(false)
 
     /** Uploads and sends a compressed photo to [roomId]. */
     suspend fun sendPhoto(roomId: String, payload: MatrixRepository.PhotoPayload): Boolean =

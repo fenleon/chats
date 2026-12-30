@@ -81,6 +81,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import de.connect2x.trixnity.clientserverapi.model.push.SetPushRule
 import de.connect2x.trixnity.clientserverapi.model.user.Filters
@@ -7002,13 +7003,21 @@ object MatrixRepository {
      * encrypted/plain split the DSL performs). `audio/ogg; codecs=opus` is the
      * MSC3245 canonical voice-message mimetype; LINE audio is m4a/AAC
      * (`audio/mp4`) instead — the LINE bridge sends that untouched and
-     * transcodes everything else with ffmpeg. Body/filename and the always-
-     * present `info.duration` match Beeper Android's voice notes (the LINE
-     * bridge forwards duration as DURATION/AUDLEN). [durationMs] comes from
-     * the recorder's wall clock; MediaMetadataRetriever is the fallback.
+     * transcodes everything else with ffmpeg. Body and filename are Beeper's
+     * `voice_message` placeholder (equal, so clients don't render it as a
+     * caption) and `info.duration` is always present (the LINE bridge
+     * forwards duration as DURATION/AUDLEN). `org.matrix.msc1767.audio` carries the
+     * duration + recorder waveform (0..255 bars) so WhatsApp renders the
+     * voice-note waveform like it does for its own notes. [durationMs] comes
+     * from the recorder's wall clock; MediaMetadataRetriever is the fallback.
      * @return true when the send was enqueued.
      */
-    suspend fun sendVoiceNote(roomId: String, file: java.io.File, durationMs: Long? = null): Boolean {
+    suspend fun sendVoiceNote(
+        roomId: String,
+        file: java.io.File,
+        durationMs: Long? = null,
+        waveform: List<Int>? = null,
+    ): Boolean {
         val c = client ?: return false
         val matrixRoomId = RoomId(roomId)
         // One-shot self-heal for the bridge-key bug window (see the
@@ -7028,7 +7037,6 @@ object MatrixRepository {
         val mediaService = c.di.get<MediaService>(MediaService::class)
         val isM4a = file.name.endsWith(".m4a", ignoreCase = true)
         val mimeType = if (isM4a) "audio/mp4" else "audio/ogg; codecs=opus"
-        val voiceFileName = if (isM4a) "voice_message.m4a" else "voice_message.ogg"
         val isEncryptedRoom = withTimeoutOrNull(ROOM_BUDGET_MS) {
             c.room.getById(matrixRoomId).first()?.encrypted
         } == true
@@ -7050,13 +7058,17 @@ object MatrixRepository {
             buildJsonObject {
                 put("msgtype", "m.audio")
                 put("body", "voice_message")
-                put("filename", voiceFileName)
+                put("filename", "voice_message")
                 putJsonObject("info") {
                     put("mimetype", mimeType)
                     put("size", bytes.size)
                     put("duration", measuredDurationMs)
                 }
                 putJsonObject("org.matrix.msc3245.voice") {}
+                putJsonObject("org.matrix.msc1767.audio") {
+                    put("duration", measuredDurationMs)
+                    putJsonArray("waveform") { waveform?.forEach { add(JsonPrimitive(it)) } }
+                }
                 put("file", json.parseToJsonElement(json.encodeToString(EncryptedFile.serializer(), sentFile)))
             }
         } else {
@@ -7069,13 +7081,17 @@ object MatrixRepository {
             buildJsonObject {
                 put("msgtype", "m.audio")
                 put("body", "voice_message")
-                put("filename", voiceFileName)
+                put("filename", "voice_message")
                 putJsonObject("info") {
                     put("mimetype", mimeType)
                     put("size", bytes.size)
                     put("duration", measuredDurationMs)
                 }
                 putJsonObject("org.matrix.msc3245.voice") {}
+                putJsonObject("org.matrix.msc1767.audio") {
+                    put("duration", measuredDurationMs)
+                    putJsonArray("waveform") { waveform?.forEach { add(JsonPrimitive(it)) } }
+                }
                 put("url", url)
             }
         }
@@ -7086,9 +7102,9 @@ object MatrixRepository {
         )
         val txnId = runCatching {
             c.room.sendMessage(matrixRoomId) {
-                // Beeper's voice-message body/filename: bridges key off
-                // m.audio + msc3245.voice, and this placeholder keeps other
-                // clients from rendering an empty caption row.
+                // Beeper's voice-note placeholder: body and filename are both
+                // "voice_message", so clients don't render the body as a
+                // caption (a body that differs from the filename does).
                 content(content)
             }
         }.getOrNull() ?: return false
